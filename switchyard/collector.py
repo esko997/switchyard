@@ -11,7 +11,7 @@ import signal
 import subprocess
 import time
 
-from .leases import LedgerBroker, LeaseBusy, mark_uncertain
+from .leases import LedgerBroker, LeaseBusy
 from .models import Snapshot
 from . import container_probe, host_keys, probe
 from . import host_context
@@ -236,16 +236,6 @@ def _run(command, source, deadline):
                             if len(buffer) > (MAX_STDOUT if buffer is output else MAX_STDERR):
                                 raise CollectionError("Observation output limit exceeded")
             status = child.wait(timeout=max(0.001, deadline - time.monotonic()))
-        if command[0] == "ssh" and status == 255:
-            # OpenSSH emits this diagnostic before a session can dispatch a command.
-            # Any other 255 (including a dropped established channel) is ambiguous.
-            diagnostic = bytes(errors).strip()
-            pre_connection = (not output and b"\n" not in diagnostic
-                              and diagnostic.startswith((b"ssh: connect to host ", b"ssh: Could not resolve hostname ")))
-            if not pre_connection:
-                mark_uncertain("SSH observation completion unconfirmed")
-        elif status < 0:
-            mark_uncertain("observation process died by signal")
         return status, bytes(output)
     except subprocess.TimeoutExpired as error:
         raise CollectionError("Observation deadline exceeded") from error
@@ -400,7 +390,7 @@ def _apply_cpu_delta(snapshot, previous):
     return Snapshot.model_validate(snapshot).model_dump()
 
 
-def collect_host(config: dict, *, mode="full", previous=None, state_dir=None) -> dict:
+def collect_host(config: dict, *, mode="full", previous=None, state_dir=None, acquire_lease: bool = True) -> dict:
     started = time.monotonic()
     try:
         if mode not in {"full", "fast", "storage"}:
@@ -414,9 +404,17 @@ def collect_host(config: dict, *, mode="full", previous=None, state_dir=None) ->
         source = _probe_source(config, mode=mode)
         if config["transport"] == "ssh":
             command = _ssh_command(config)
-            lease = LedgerBroker({config["host_id"]: Path(config["ledger"])}, state_dir=state_dir).hold(
-                config["host_id"], owner="switchyard", scope="read-only observation; configured unit allowlists",
-                worktree=str(Path(__file__).resolve().parents[1]))
+            broker = LedgerBroker({config["host_id"]: Path(config["ledger"])}, state_dir=state_dir)
+            if acquire_lease:
+                lease = broker.hold(
+                    config["host_id"], owner="switchyard", scope="read-only observation; configured unit allowlists",
+                    worktree=str(Path(__file__).resolve().parents[1]), strict=False, ttl=60)
+            else:
+                # Background monitoring checks whether a host is leased or blocked without
+                # writing an exclusive lease row on every 10-second poll.
+                if broker.is_busy(config["host_id"]):
+                    raise LeaseBusy(f"{config['host_id']}: device lease is busy")
+                lease = nullcontext(None)
         else:
             command = None
             lease = nullcontext(None)
@@ -467,7 +465,7 @@ def scan_host_key(config, *, address, port, state_dir=None):
         source = b""
         lease = LedgerBroker({config["host_id"]: Path(config["ledger"])}, state_dir=state_dir).hold(
             config["host_id"], owner="switchyard", scope="read-only host-key scan; no trust granted",
-            worktree=str(Path(__file__).resolve().parents[1]))
+            worktree=str(Path(__file__).resolve().parents[1]), strict=False, ttl=30)
         with lease:
             status, output = _run(command, source, started + 8)
             if status == 0:

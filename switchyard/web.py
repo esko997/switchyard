@@ -121,6 +121,9 @@ ROUTES = (
     Route("POST", "/api/leases", "lease", "_r_lease_hold", body_limit=MAX_SMALL_BODY_BYTES),
     Route("POST", "/api/leases/{id}/renew", "lease", "_r_lease_renew", body_limit=MAX_SMALL_BODY_BYTES, empty_body=True),
     Route("POST", "/api/leases/{id}/release", "lease", "_r_lease_release", body_limit=MAX_SMALL_BODY_BYTES, empty_body=True),
+    # Operator-only lock recovery (break active lease or clear suspect/blocked device).
+    Route("POST", "/api/locks/{id}/break", "operator", "_r_lock_break", body_limit=MAX_SMALL_BODY_BYTES),
+    Route("POST", "/api/locks/{id}/clear", "operator", "_r_lock_clear", body_limit=MAX_SMALL_BODY_BYTES),
     # Host-touching actions with hosts known from the request.
     Route("POST", "/api/observations/host", "operate", "_r_observe_host", hosts="_hosts_observe"),
     Route("POST", "/api/operations/shell", "operate", "_r_operation", hosts="_hosts_shell"),
@@ -923,6 +926,45 @@ class _Handler(BaseHTTPRequestHandler):
         self._lease_owned(groups[0])
         manager = self.server.service.agent_leases()
         self._json(200, self._lease_call(lambda: manager.release(groups[0])))
+
+    def _r_lock_break(self, groups: tuple, data: dict[str, Any]) -> None:
+        if not {"reason", "confirm_device"} <= set(data) <= {"reason", "confirm_device", "attest_stopped"}:
+            raise AuthError(400, "reason and confirm_device are required (optional attest_stopped)")
+        reason = data["reason"]
+        confirm_device = data["confirm_device"]
+        attest = data.get("attest_stopped")
+        if not isinstance(reason, str) or not reason.strip() or len(reason) > 512:
+            raise AuthError(400, "reason must be nonempty text (at most 512 characters)")
+        if not isinstance(confirm_device, str) or not confirm_device.strip() or len(confirm_device) > 64:
+            raise AuthError(400, "confirm_device must be the exact device label")
+        if attest is not None and (not isinstance(attest, str) or not attest.strip() or len(attest) > 512):
+            raise AuthError(400, "attest_stopped must be nonempty text (at most 512 characters)")
+        operator_name = self.identity.username or "operator"
+        manager = self.server.service.agent_leases()
+        import io as _io
+        result = self._lease_call(lambda: manager.break_lease(
+            groups[0], reason=reason.strip(), attest_stopped=attest.strip() if attest is not None else None,
+            confirm=lambda label: confirm_device.strip() == label,
+            identity={"user": operator_name, "agent": None}, output=_io.StringIO()))
+        self._json(200, {key: result.get(key) for key in ("device", "status", "blocked", "attestation", "revoked")})
+
+    def _r_lock_clear(self, groups: tuple, data: dict[str, Any]) -> None:
+        if set(data) != {"attest_stopped", "confirm_device"}:
+            raise AuthError(400, "attest_stopped and confirm_device are required")
+        attest = data["attest_stopped"]
+        confirm_device = data["confirm_device"]
+        if not isinstance(attest, str) or not attest.strip() or len(attest) > 512:
+            raise AuthError(400, "attest_stopped must be nonempty text (at most 512 characters)")
+        if not isinstance(confirm_device, str) or not confirm_device.strip() or len(confirm_device) > 64:
+            raise AuthError(400, "confirm_device must be the exact device label")
+        operator_name = self.identity.username or "operator"
+        manager = self.server.service.agent_leases()
+        import io as _io
+        result = self._lease_call(lambda: manager.clear_block(
+            groups[0], attest_stopped=attest.strip(),
+            confirm=lambda label: confirm_device.strip() == label,
+            identity={"user": operator_name, "agent": None}, output=_io.StringIO()))
+        self._json(200, {key: result.get(key) for key in ("device", "status")})
 
     # ---- existing desk actions -----------------------------------------------------------------
 

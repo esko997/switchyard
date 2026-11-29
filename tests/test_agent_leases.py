@@ -158,10 +158,16 @@ class AgentLeaseTests(unittest.TestCase):
         self.assertEqual(self.manager.status("test-handheld")["state"], "free")
         self.assertEqual(self.manager.states.records()[0]["reason"], "not-dispatched")
 
-    def test_transport_failure_and_child_signal_leave_suspect(self):
+    def test_transport_failure_and_child_signal_behavior_cooperative_and_strict(self):
+        # Cooperative default releases cleanly once the local child group is reaped.
         for source in ("raise SystemExit(255)", "import os,signal; os.kill(os.getpid(),signal.SIGTERM)"):
-            with self.subTest(source=source):
-                self.manager.run("test-handheld", [sys.executable, "-c", source], scope="uncertain remote work")
+            with self.subTest(mode="cooperative", source=source):
+                self.manager.run("test-handheld", [sys.executable, "-c", source], scope="cooperative work")
+                self.assertIsNone(self.manager.states.current("TESTHANDHELD"))
+        # Opt-in strict mode keeps fail-closed suspect reservation.
+        for source in ("raise SystemExit(255)", "import os,signal; os.kill(os.getpid(),signal.SIGTERM)"):
+            with self.subTest(mode="strict", source=source):
+                self.manager.run("test-handheld", [sys.executable, "-c", source], scope="uncertain remote work", strict=True)
                 current = self.manager.states.current("TESTHANDHELD")
                 self.assertEqual(current["status"], "suspect")
                 with self.assertRaises(LeaseBusy):
@@ -169,8 +175,21 @@ class AgentLeaseTests(unittest.TestCase):
                 self.manager.states.break_device("TESTHANDHELD", operator="tester", reason="fixture cleanup",
                                                  attest_stopped="fixture child reaped", expected_id=current["lease_id"])
 
-    def test_expiry_restart_and_owner_death_retain_reservation(self):
-        state = self.claim()
+    def test_cooperative_expiry_and_owner_death_auto_expire(self):
+        state = self.claim(strict=False)
+        self.clock.now += 61
+        restarted = AgentLeases(collectors=self.collectors, state_dir=self.manager.root, ledger_dir=self.ledgers,
+                                clock=self.clock)
+        self.assertIsNone(restarted.states.current("TESTHANDHELD"))
+        self.assertEqual(restarted.states.read(state["lease_id"])["status"], "expired")
+        self.assertTrue(any(e["event"] == "EXPIRE" for e in restarted.states.history()))
+        dead = self.claim(strict=False)
+        self.manager.states.update(dead["lease_id"], lambda value: value.update(pid=999999999, pid_started=1))
+        self.assertIsNone(self.manager.states.current("TESTHANDHELD"))
+        self.assertEqual(self.manager.states.read(dead["lease_id"])["status"], "expired")
+
+    def test_strict_expiry_restart_and_owner_death_retain_reservation(self):
+        state = self.claim(strict=True)
         self.clock.now += 61
         restarted = AgentLeases(collectors=self.collectors, state_dir=self.manager.root, ledger_dir=self.ledgers,
                                 clock=self.clock)
@@ -179,7 +198,7 @@ class AgentLeaseTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "matching lease ID"):
             restarted.release("test-handheld")
         self.assertEqual(restarted.release(state["lease_id"])["status"], "released")
-        dead = self.claim(pid=999999999, pid_started=1)
+        dead = self.claim(strict=True, pid=999999999, pid_started=1)
         self.manager.states.update(dead["lease_id"], lambda value: value.update(pid=999999999, pid_started=1))
         self.assertTrue(self.manager.states.current("TESTHANDHELD")["suspect"])
 
@@ -201,8 +220,14 @@ class AgentLeaseTests(unittest.TestCase):
         self.assertEqual(self.manager.states.current("TESTHANDHELD")["lease_id"], next_lease["lease_id"])
         self.runner.assert_not_called()
 
-    def test_detached_expiry_cannot_be_renewed_or_released_by_alias(self):
-        result = self.manager.hold("test-handheld", scope="fixture", detached=True, ttl=60)
+    def test_detached_expiry_cooperative_and_strict(self):
+        # Cooperative default auto-expires at TTL and frees the device.
+        coop = self.manager.hold("test-handheld", scope="fixture", detached=True, ttl=60)
+        self.clock.now += 61
+        self.assertIsNone(self.manager.states.current("TESTHANDHELD"))
+        self.assertEqual(self.manager.states.read(coop["lease_id"])["status"], "expired")
+        # Strict hold quarantines as suspect on expiry.
+        result = self.manager.hold("test-handheld", scope="fixture", detached=True, ttl=60, strict=True)
         self.clock.now += 61
         with self.assertRaisesRegex(ValueError, "suspect"):
             self.manager.renew(result["lease_id"], ttl=60)
@@ -210,37 +235,46 @@ class AgentLeaseTests(unittest.TestCase):
             self.manager.release("test-handheld")
         self.assertEqual(self.manager.release(result["lease_id"])["status"], "released")
 
-    def test_holder_owner_exit_and_signal_do_not_free(self):
-        for reason in ("owner-exited", "expired", "signal", "holder-error"):
-            with self.subTest(reason=reason):
-                state = self.manager._new("test-handheld", "watch owner", None, None, "hold", 60)
-                self.manager.states.update(state["lease_id"], lambda value: value.update(state), create=True)
-                self.manager.owner_alive = lambda pid, started: reason != "owner-exited"
-                def step(seconds):
-                    if reason == "signal":
-                        os.kill(os.getpid(), signal.SIGTERM)
-                    elif reason == "holder-error":
-                        raise RuntimeError("watcher failed")
+    def test_holder_owner_exit_and_signal_cooperative_and_strict(self):
+        for strict in (False, True):
+            for reason in ("owner-exited", "expired", "signal", "holder-error"):
+                with self.subTest(strict=strict, reason=reason):
+                    state = self.manager._new("test-handheld", "watch owner", None, None, "hold", 60, strict=strict)
+                    self.manager.states.update(state["lease_id"], lambda value: value.update(state), create=True)
+                    self.manager.owner_alive = lambda pid, started: reason != "owner-exited"
+                    def step(seconds):
+                        if reason == "signal":
+                            os.kill(os.getpid(), signal.SIGTERM)
+                        elif reason == "holder-error":
+                            raise RuntimeError("watcher failed")
+                        else:
+                            self.clock.now += 60
+                    self.manager.sleep = step
+                    if reason == "holder-error":
+                        with self.assertRaisesRegex(RuntimeError, "watcher failed"):
+                            self.manager.holder(state["lease_id"])
                     else:
-                        self.clock.now += 60
-                self.manager.sleep = step
-                if reason == "holder-error":
-                    with self.assertRaisesRegex(RuntimeError, "watcher failed"):
                         self.manager.holder(state["lease_id"])
-                else:
-                    self.manager.holder(state["lease_id"])
-                self.assertEqual(self.manager.states.current("TESTHANDHELD")["status"], "suspect")
-                self.manager.release(state["lease_id"])
+                    if strict:
+                        self.assertEqual(self.manager.states.current("TESTHANDHELD")["status"], "suspect")
+                        self.manager.release(state["lease_id"])
+                    else:
+                        self.assertIsNone(self.manager.states.current("TESTHANDHELD"))
 
-    def test_unconfirmed_holder_startup_reserves_and_delayed_holder_cannot_claim(self):
+    def test_unconfirmed_holder_startup_strict_and_cooperative(self):
         with self.assertRaisesRegex(LeaseBusy, "startup unconfirmed"):
-            self.manager.hold("test-handheld", scope="watch fixture", ttl=60)
+            self.manager.hold("test-handheld", scope="watch fixture", ttl=60, strict=True)
         state = self.manager.states.records()[0]
         self.assertEqual(state["status"], "suspect")
         with self.assertRaisesRegex(ValueError, "awaiting a holder"):
             self.manager.holder(state["lease_id"])
         with self.assertRaises(LeaseBusy):
             self.manager.run("test-handheld", ["never-run"], scope="contender")
+        self.manager.release(state["lease_id"])
+        # Cooperative startup failure cleans up without quarantining the device.
+        with self.assertRaisesRegex(LeaseBusy, "startup unconfirmed"):
+            self.manager.hold("test-handheld", scope="watch fixture", ttl=60)
+        self.assertIsNone(self.manager.states.current("TESTHANDHELD"))
 
     def test_integrated_holder_command_and_mapping(self):
         for executable in ("", "relative", "/host/../unsafe", "/host/helper\n"):
@@ -286,8 +320,9 @@ class AgentLeaseTests(unittest.TestCase):
 ATTACH_HARNESS = (
     "from switchyard.agent_leases import AgentLeases; import sys; "
     "m=AgentLeases(ledger_dir=sys.argv[1],state_dir=sys.argv[2],hosts=('test-handheld','host-b')); "
-    "beat=float(sys.argv[3]) if len(sys.argv)>3 else None; "
-    "sys.exit(m.attach('test-handheld',scope='remote fixture',origin_host='host-b',origin_user='tester',heartbeat=beat,completion_proof=True))")
+    "beat=float(sys.argv[3]) if len(sys.argv)>3 and sys.argv[3]!='none' else None; "
+    "strict=(len(sys.argv)>4 and sys.argv[4]=='strict'); "
+    "sys.exit(m.attach('test-handheld',scope='remote fixture',origin_host='host-b',origin_user='tester',heartbeat=beat,completion_proof=True,strict=strict))")
 
 
 class RemoteCallerTests(unittest.TestCase):
@@ -298,10 +333,10 @@ class RemoteCallerTests(unittest.TestCase):
         self.manager = AgentLeases(hosts=("test-handheld", "host-b"), state_dir=self.root / "state",
                                    ledger_dir=self.root / "metadata")
 
-    def spawn_attach(self, heartbeat=None):
-        child = subprocess.Popen([sys.executable, "-c", ATTACH_HARNESS, str(self.manager.ledger_dir),
-                                  str(self.manager.root), *([] if heartbeat is None else [str(heartbeat)])],
-                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    def spawn_attach(self, heartbeat=None, *, strict=False):
+        args = [sys.executable, "-c", ATTACH_HARNESS, str(self.manager.ledger_dir), str(self.manager.root),
+                "none" if heartbeat is None else str(heartbeat), "strict" if strict else "coop"]
+        child = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         def cleanup():
             if child.poll() is None:
                 child.kill()
@@ -318,7 +353,8 @@ class RemoteCallerTests(unittest.TestCase):
 
     def test_done_is_the_only_normal_attach_completion(self):
         child, claim = self.spawn_attach(heartbeat=5)
-        self.assertEqual(set(claim), {"status", "lease_id", "device", "expires_at", "env"})
+        self.assertEqual(set(claim), {"status", "lease_id", "device", "expires_at", "env", "strict"})
+        self.assertFalse(claim["strict"])
         self.assertEqual(claim["env"]["SWITCHYARD_LEASE_ID"], claim["lease_id"])
         stdout, stderr = child.communicate("\n\ndone\n", timeout=10)
         self.assertEqual(child.returncode, 0, stderr)
@@ -326,10 +362,27 @@ class RemoteCallerTests(unittest.TestCase):
                                             "device": "TESTHANDHELD", "reason": "released"})
         self.assertEqual(self.manager.status("test-handheld")["state"], "free")
 
-    def test_eof_with_or_without_heartbeat_retains_after_process_exit_and_restart(self):
+    def test_cooperative_eof_enters_grace_and_auto_expires(self):
+        clock = Clock()
+        manager = AgentLeases(hosts=("test-handheld", "host-b"), state_dir=self.root / "coop-eof",
+                              ledger_dir=self.root / "metadata", clock=clock, monotonic=clock)
+        with patch("switchyard.agent_leases._read_input", return_value=(True, b"")):
+            self.assertNotEqual(manager.attach("test-handheld", scope="remote fixture", origin_host="host-b",
+                                               origin_user="tester", completion_proof=True, output=io.StringIO()), 0)
+        current = manager.states.current("TESTHANDHELD")
+        self.assertIsNotNone(current)
+        self.assertEqual(current["status"], "claimed")
+        self.assertTrue(current["detached"])
+        self.assertEqual(current["disconnect_cause"], "disconnected")
+        # After the 120s grace window, it automatically expires and frees the device.
+        clock.now += 121
+        self.assertIsNone(manager.states.current("TESTHANDHELD"))
+        self.assertEqual(manager.states.read(current["lease_id"])["status"], "expired")
+
+    def test_eof_with_or_without_heartbeat_retains_after_process_exit_and_restart_when_strict(self):
         for heartbeat in (None, 30):
             with self.subTest(heartbeat=heartbeat):
-                child, claim = self.spawn_attach(heartbeat)
+                child, claim = self.spawn_attach(heartbeat, strict=True)
                 stdout, stderr = child.communicate("", timeout=10)
                 self.assertNotEqual(child.returncode, 0, stderr)
                 self.assertEqual(stdout, "")
@@ -347,9 +400,9 @@ class RemoteCallerTests(unittest.TestCase):
                 restarted.states.break_device("TESTHANDHELD", operator="tester", reason="cleanup fixture",
                                                attest_stopped="fixture command never dispatched", expected_id=claim["lease_id"])
 
-    def test_signal_and_killed_attach_never_release(self):
+    def test_signal_and_killed_attach_never_release_when_strict(self):
         for signum in (signal.SIGTERM, signal.SIGHUP, signal.SIGKILL):
-            child, claim = self.spawn_attach(heartbeat=30)
+            child, claim = self.spawn_attach(heartbeat=30, strict=True)
             child.send_signal(signum)
             child.wait(timeout=10)
             current = self.manager.states.current("TESTHANDHELD")
@@ -357,8 +410,8 @@ class RemoteCallerTests(unittest.TestCase):
             self.manager.states.break_device("TESTHANDHELD", operator="tester", reason="fixture cleanup",
                                              attest_stopped="no command dispatched", expected_id=claim["lease_id"])
 
-    def test_silence_retains_while_late_matching_done_can_complete(self):
-        child, claim = self.spawn_attach(heartbeat=1)
+    def test_silence_retains_while_late_matching_done_can_complete_when_strict(self):
+        child, claim = self.spawn_attach(heartbeat=1, strict=True)
         deadline = time.monotonic() + 5
         while not self.manager.states.read(claim["lease_id"]).get("suspect") and time.monotonic() < deadline:
             time.sleep(0.05)
@@ -367,9 +420,9 @@ class RemoteCallerTests(unittest.TestCase):
         self.assertEqual(child.returncode, 0, stderr)
         self.assertEqual(json.loads(stdout)["status"], "released")
 
-    def test_deadline_and_output_failure_are_not_completion(self):
+    def test_deadline_and_output_failure_strict_and_cooperative(self):
         for failure in ("deadline", "output"):
-            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as directory:
+            with self.subTest(mode="strict", failure=failure), tempfile.TemporaryDirectory() as directory:
                 clock = Clock()
                 manager = AgentLeases(hosts=("fixture",), state_dir=Path(directory) / "state",
                                        ledger_dir=Path(directory) / "metadata", clock=clock)
@@ -380,9 +433,20 @@ class RemoteCallerTests(unittest.TestCase):
                     clock.now += 7201
                     return False, b""
                 with patch("switchyard.agent_leases._read_input", side_effect=reader):
-                    self.assertNotEqual(manager.attach("fixture", scope="fixture", output=output), 0)
+                    self.assertNotEqual(manager.attach("fixture", scope="fixture", output=output, strict=True), 0)
                 current = manager.states.current("FIXTURE")
                 self.assertEqual(current["status"], "suspect")
+        # Cooperative deadline auto-expires immediately.
+        with tempfile.TemporaryDirectory() as directory:
+            clock = Clock()
+            manager = AgentLeases(hosts=("fixture",), state_dir=Path(directory) / "state",
+                                   ledger_dir=Path(directory) / "metadata", clock=clock)
+            def reader(fd, timeout):
+                clock.now += 7201
+                return False, b""
+            with patch("switchyard.agent_leases._read_input", side_effect=reader):
+                self.assertNotEqual(manager.attach("fixture", scope="fixture", output=io.StringIO()), 0)
+            self.assertIsNone(manager.states.current("FIXTURE"))
 
     def test_stale_done_cannot_complete_a_replacement_generation(self):
         child, claim = self.spawn_attach(heartbeat=30)

@@ -11,6 +11,7 @@ from pathlib import Path
 import re
 import select
 import signal
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -35,6 +36,10 @@ BREAK_REFUSED = "lease break is for the operator at a terminal; agents must defe
 LAUNCHER_COMMS = {"uv", "python", "python3", "switchyard", "sh", "dash", "env", "timeout", "flock"}
 # `lease attach` binds a remote caller's lease to its SSH connection; this caps a forgotten one.
 ATTACH_CAP_SECONDS = 7200
+# Cooperative `lease attach` disconnect grace window before auto-expiry (enough for remote SIGKILL cleanup).
+ATTACH_DISCONNECT_GRACE = 120
+# How often attach/holder loops poll SQLite for external break/release (avoids hammering the DB 4-5x/sec).
+STATE_POLL_INTERVAL = 1.0
 PASEO_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}\Z")
 USER_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]{0,63}\Z")
 
@@ -240,6 +245,12 @@ def busy_message(row):
             lost = "connection lost"
         suffix += f"; {lost} ({lease.get('suspect_cause') or 'unknown cause'}), command state unknown; " \
                   "the operator must inspect and attest stopped before clearing this reservation"
+    elif lease.get("disconnected_at"):
+        try:
+            left = max(0, int(_epoch(lease["expires_at"]) - time.time()))
+            suffix += f"; connection lost ({lease.get('disconnect_cause') or 'disconnected'}), auto-expires in {_age(left)}"
+        except (KeyError, TypeError, ValueError, OverflowError):
+            suffix += "; connection lost, expiring shortly"
     message = f"{row.get('device', 'Device')} busy: {attribution}; {scope}{suffix}"
     if row.get("blocked"):
         message += "; also " + blocked_message(row.get("device", "Device"), row["blocked"])
@@ -368,14 +379,14 @@ class AgentLeases:
         return {"owner": _text(f"{base}@{host}"), "owner_pid": None, "owner_started": None,
                 "paseo_agent_id": agent_id, "origin_host": host}
 
-    def _new(self, device, scope, owner, worktree, mode, ttl=None, origin=None):
+    def _new(self, device, scope, owner, worktree, mode, ttl=None, origin=None, *, strict=False):
         label, path, config = self.resolve(device)
         identity = origin or caller_identity(self.paseo_agents)
         lease_id = uuid.uuid4().hex
         state = {"lease_id": lease_id, "device": label, "ledger": str(path), "ledger_dir": str(self.ledger_dir),
                  **identity, "owner": identity["owner"] if origin or owner is None else _text(owner),
                  "scope": _text(scope), "worktree": _text(str(worktree if worktree is not None else Path.cwd())),
-                 "mode": mode, "status": "starting", "created_at": _iso(self.clock()),
+                 "mode": mode, "status": "starting", "strict": bool(strict), "created_at": _iso(self.clock()),
                  "expires_at": _iso(self.clock() + ttl) if ttl else None, "ttl_seconds": ttl,
                  "holder_unit": f"switchyard-lease-{label.lower()}-{lease_id[:8]}" if mode == "hold" else None}
         state["env"] = self._exports(state, config)
@@ -428,12 +439,12 @@ class AgentLeases:
                     raise LeaseBusy(busy_message(self.status(state["device"]))) from None
                 self.sleep(min(1, remaining))
 
-    def run(self, device, command, *, scope, owner=None, worktree=None, wait=0, pass_lock_fd=False):
+    def run(self, device, command, *, scope, owner=None, worktree=None, wait=0, pass_lock_fd=False, strict=False):
         if pass_lock_fd:
             raise ValueError("--pass-lock-fd is unsupported by durable leases; migrate the caller to lease run")
         if not command or any(not isinstance(arg, str) for arg in command):
             raise ValueError("lease run requires a command after --")
-        state = self._claim(self._new(device, scope, owner, worktree, "run"), wait)
+        state = self._claim(self._new(device, scope, owner, worktree, "run", strict=strict), wait)
         lease_id, child, received, previous = state["lease_id"], None, [], {}
         reaped, code = False, None
         def forward(signum, _frame):
@@ -473,10 +484,20 @@ class AgentLeases:
                 signal.signal(signum, handler)
             if child is None:
                 self.states.finish(lease_id, reason="not-dispatched", outcome="failed")
-            elif reaped and not received and code >= 0 and code != 255 and not _group_alive(child.pid):
-                self.states.finish(lease_id, reason="completed", outcome="completed", details={"exit_code": code})
+            elif strict:
+                if reaped and not received and code >= 0 and code != 255 and not _group_alive(child.pid):
+                    self.states.finish(lease_id, reason="completed", outcome="completed", details={"exit_code": code})
+                else:
+                    self.states.suspect(lease_id, "transport-lost" if code == 255 else "command-completion-unconfirmed")
             else:
-                self.states.suspect(lease_id, "transport-lost" if code == 255 else "command-completion-unconfirmed")
+                if reaped and not _group_alive(child.pid):
+                    if received or code < 0:
+                        self.states.finish(lease_id, reason="interrupted", outcome="cancelled", details={"exit_code": code})
+                    else:
+                        self.states.finish(lease_id, reason="completed", outcome="completed", details={"exit_code": code})
+                else:
+                    self.states.expire_grace(lease_id, grace_seconds=ATTACH_DISCONNECT_GRACE,
+                                             cause="command-group-alive")
 
     def _operator(self, identity):
         identity = identity or {"user": getpass.getuser(), "agent": agent_ancestry()}
@@ -534,9 +555,13 @@ class AgentLeases:
         return {"device": label, "status": "cleared", "clear": record}
 
     def attach(self, device, *, scope, owner=None, worktree=None, wait=0, agent_id=None, origin_host=None,
-               origin_user=None, heartbeat=None, input_fd=0, output=None, completion_proof=False):
-        """Only `done` attests completion. EOF, silence, signals and expiry retain
-        a durable suspect reservation, even without heartbeat negotiation."""
+               origin_user=None, heartbeat=None, input_fd=0, output=None, completion_proof=False, strict=False):
+        """Hold a lease for a remote `lease run`.
+
+        By default (strict=False), unexpected disconnect, silence, or signal puts the lease
+        into a short disconnect grace window before auto-expiring. With strict=True, only
+        `done` releases; disconnect, silence, signal, or expiry quarantines as suspect.
+        """
         if origin_host is not None and completion_proof is not True:
             raise ValueError("Remote lease attach requires a completion-proof client; update switchyard-remote before dispatch")
         if heartbeat is not None and (isinstance(heartbeat, bool) or not isinstance(heartbeat, (int, float))
@@ -544,7 +569,7 @@ class AgentLeases:
             raise ValueError("--heartbeat must be between 1 and 600 seconds")
         output = sys.stdout if output is None else output
         origin = self._origin(owner, agent_id, origin_host, origin_user)
-        state = self._new(device, scope, owner, worktree, "attach", ATTACH_CAP_SECONDS, origin)
+        state = self._new(device, scope, owner, worktree, "attach", ATTACH_CAP_SECONDS, origin, strict=strict)
         state["via"] = "switchyard lease attach" + (f" from {origin['origin_host']}" if origin else "")
         if heartbeat is not None:
             state["heartbeat_seconds"] = heartbeat
@@ -561,6 +586,11 @@ class AgentLeases:
             if len(attempts) == 1:
                 return None
             return "signal" if received else "disconnected" if _read_input(input_fd, 0)[0] else None
+        def on_unconfirmed(lease_id, cause):
+            if strict:
+                self.states.suspect(lease_id, cause)
+            else:
+                self.states.expire_grace(lease_id, grace_seconds=ATTACH_DISCONNECT_GRACE, cause=cause)
         try:
             if threading.current_thread() is threading.main_thread():
                 for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
@@ -569,19 +599,39 @@ class AgentLeases:
             claimed = True
             lease_id = state["lease_id"]
             if not emit({"status": "claimed", "lease_id": lease_id, "device": state["device"],
-                         "expires_at": state["expires_at"], "env": state["env"]}):
-                self.states.suspect(lease_id, "claim-delivery-unconfirmed")
+                         "expires_at": state["expires_at"], "env": state["env"], "strict": bool(strict)}):
+                on_unconfirmed(lease_id, "claim-delivery-unconfirmed")
                 return 1
             heard, buffer = self.monotonic(), b""
+            current = state
+            next_poll = self.monotonic() + STATE_POLL_INTERVAL
             while True:
-                current = self.states.read(lease_id)
+                now_mono = self.monotonic()
+                if now_mono >= next_poll:
+                    next_poll = now_mono + STATE_POLL_INTERVAL
+                    try:
+                        current = self.states.read(lease_id)
+                    except sqlite3.OperationalError:
+                        pass
                 if current.get("status") not in {"claimed", "suspect"}:
                     return 1
-                if received or self.clock() >= _epoch(current["expires_at"]):
-                    self.states.suspect(lease_id, "signal" if received else "expired")
+                if received:
+                    on_unconfirmed(lease_id, "signal")
                     return 1
-                if heartbeat is not None and not current.get("suspect") and self.monotonic() - heard >= heartbeat:
-                    self.states.suspect(lease_id, "silent")
+                if self.clock() >= _epoch(current["expires_at"]):
+                    if strict:
+                        self.states.suspect(lease_id, "expired")
+                    else:
+                        self.states.finish(lease_id, reason="expired", outcome="expired")
+                        emit({"status": "released", "lease_id": lease_id, "device": state["device"], "reason": "expired"})
+                    return 1
+                if heartbeat is not None and not current.get("suspect") and now_mono - heard >= heartbeat:
+                    if strict:
+                        self.states.suspect(lease_id, "silent")
+                        current = self.states.read(lease_id)
+                    else:
+                        self.states.expire_grace(lease_id, grace_seconds=ATTACH_DISCONNECT_GRACE, cause="silent")
+                        return 1
                 eof, data = _read_input(input_fd, 0.25)
                 if data:
                     heard = self.monotonic()
@@ -593,31 +643,31 @@ class AgentLeases:
                         emit({"status": "released", "lease_id": lease_id, "device": state["device"], "reason": "released"})
                         return 0
                 if eof:
-                    self.states.suspect(lease_id, "disconnected")
+                    on_unconfirmed(lease_id, "disconnected")
                     return 1
         except _Cancelled:
             return 1
         except BaseException:
             if claimed:
-                self.states.suspect(state["lease_id"], "attach-error")
+                on_unconfirmed(state["lease_id"], "attach-error")
             raise
         finally:
             for signum, handler in previous.items():
                 signal.signal(signum, handler)
 
     def hold(self, device, *, scope, ttl=3600, owner=None, worktree=None, wait=0, detached=False,
-             agent_id=None, origin_host=None, origin_user=None):
+             agent_id=None, origin_host=None, origin_user=None, strict=False):
         ttl = validate_ttl(ttl)
         self._wait(wait)
         origin = self._origin(owner, agent_id, origin_host, origin_user)
         if origin and not detached:
             raise ValueError("--origin-host requires --detached: the owning process is not on this host")
-        state = self._new(device, scope, owner, worktree, "hold", ttl, origin)
+        state = self._new(device, scope, owner, worktree, "hold", ttl, origin, strict=strict)
         state.update(wait_seconds=wait, detached=detached)
         if detached:
             state["via"] = "switchyard lease hold --detached" + (f" from {origin['origin_host']}" if origin else "")
-            # TTL-only holds need no watcher process. Expiry is reconciled by the
-            # store to suspect, never permission to dispatch another operation.
+            # TTL-only holds need no watcher process. Cooperative holds auto-expire on TTL;
+            # strict holds reconcile to suspect until operator attestation.
             state = self._claim(state, wait)
             return {key: state[key] for key in ("lease_id", "device", "expires_at", "holder_unit", "env")}
         if host_context.enabled():
@@ -651,7 +701,10 @@ class AgentLeases:
         except BaseException:
             current = self.states.read(state["lease_id"])
             if current["status"] in {"starting", "claimed", "suspect"}:
-                self.states.suspect(state["lease_id"], "holder-startup-unconfirmed")
+                if strict:
+                    self.states.suspect(state["lease_id"], "holder-startup-unconfirmed")
+                else:
+                    self.states.finish(state["lease_id"], reason="holder-startup-unconfirmed", outcome="failed")
             raise
 
     def holder(self, lease_id):
@@ -661,7 +714,13 @@ class AgentLeases:
         label, path, _ = self.resolve(state["device"])
         if str(path) != state["ledger"] or label != state["device"]:
             raise ValueError("Lease ledger changed")
+        strict = bool(state.get("strict", False))
         received, previous, claimed = [], {}, False
+        def on_end(cause):
+            if strict:
+                self.states.suspect(lease_id, cause)
+            else:
+                self.states.finish(lease_id, reason=cause, outcome="expired")
         try:
             if threading.current_thread() is threading.main_thread():
                 for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
@@ -670,15 +729,23 @@ class AgentLeases:
                                 lambda: "signal" if received else
                                 "cancelled" if self.states.read(lease_id).get("status") != "starting" else None)
             claimed = True
+            current = state
+            next_poll = self.monotonic() + STATE_POLL_INTERVAL
             while True:
-                current = self.states.read(lease_id)
+                now_mono = self.monotonic()
+                if now_mono >= next_poll:
+                    next_poll = now_mono + STATE_POLL_INTERVAL
+                    try:
+                        current = self.states.read(lease_id)
+                    except sqlite3.OperationalError:
+                        pass
                 if current["status"] not in {"claimed", "suspect"}:
                     return
                 if received or self.clock() >= _epoch(current["expires_at"]):
-                    self.states.suspect(lease_id, "signal" if received else "expired")
+                    on_end("signal" if received else "expired")
                     return
                 if not self.owner_alive(current.get("owner_pid"), current.get("owner_started")):
-                    self.states.suspect(lease_id, "owner-exited")
+                    on_end("owner-exited")
                     return
                 self.sleep(0.2)
         except (LeaseBusy, _Cancelled) as error:
@@ -687,7 +754,10 @@ class AgentLeases:
                                    details={"error": str(error), "busy": isinstance(error, LeaseBusy)})
             raise
         except BaseException:
-            self.states.suspect(lease_id, "holder-error")
+            if strict:
+                self.states.suspect(lease_id, "holder-error")
+            else:
+                self.states.finish(lease_id, reason="holder-error", outcome="failed")
             raise
         finally:
             for signum, handler in previous.items():

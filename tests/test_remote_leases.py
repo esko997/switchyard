@@ -222,8 +222,7 @@ class RemoteClientTests(unittest.TestCase):
                 releases = [call for call in self.calls() if call[-1].endswith("lease release " + "f" * 32)]
                 self.assertEqual(releases, [])
                 if mode == "die":
-                    self.assertIn("leaving", stderr.getvalue())
-                    self.assertIn("reserved", stderr.getvalue())
+                    self.assertIn("auto-expire", stderr.getvalue())
                 self.log.unlink()
 
     def test_lost_lease_kills_a_command_that_ignores_sigterm(self):
@@ -254,7 +253,7 @@ class RemoteClientTests(unittest.TestCase):
     def test_unreachable_after_loss_never_sends_a_second_completion_command(self):
         os.environ.update(FAKE_SSH_MODE="die", FAKE_SSH_EXIT="255")
         with redirect_stderr(io.StringIO()) as stderr:
-            self.assertEqual(self.client.main(["lease", "run", "test-handheld", "--scope", "s", "--", "sleep", "30"]), 76)
+            self.assertEqual(self.client.main(["lease", "run", "test-handheld", "--scope", "s", "--strict", "--", "sleep", "30"]), 76)
         attempts = [call for call in self.calls() if "lease release " in call[-1]]
         self.assertEqual(attempts, [])
         self.assertIn("reserved", stderr.getvalue())
@@ -271,12 +270,20 @@ class RemoteClientTests(unittest.TestCase):
         self.assertEqual(entries[-1], {"line": "done", "command_reaped": True})
         self.assertEqual(self.remote()[self.remote().index("--heartbeat") + 1], "60")
 
-    def test_ssh_exit_255_never_sends_done_or_alias_release(self):
+    def test_ssh_exit_255_cooperative_releases_and_strict_withholds_done(self):
         os.environ.update(FAKE_SSH_MODE="record", FAKE_DONE_LOG=str(self.root / "done.log"),
                           FAKE_PID_FILE=str(self.root / "pid"))
         source = "import os,sys; open(sys.argv[1],'w').write(str(os.getpid())); sys.exit(255)"
+        # Cooperative default sends `done` once the local child group is reaped (e.g. sleeping Deck No route to host).
         with redirect_stderr(io.StringIO()):
             self.assertEqual(self.client.main(["lease", "run", "test-handheld", "--scope", "s", "--",
+                                               sys.executable, "-c", source, os.environ["FAKE_PID_FILE"]]), 255)
+        entries = [json.loads(line) for line in (self.root / "done.log").read_text().splitlines()]
+        self.assertTrue(any(entry["line"] == "done" for entry in entries))
+        # Strict mode withholds `done` so the authority quarantines the device.
+        (self.root / "done.log").unlink()
+        with redirect_stderr(io.StringIO()):
+            self.assertEqual(self.client.main(["lease", "run", "test-handheld", "--scope", "s", "--strict", "--",
                                                sys.executable, "-c", source, os.environ["FAKE_PID_FILE"]]), 255)
         entries = [json.loads(line) for line in (self.root / "done.log").read_text().splitlines()]
         self.assertFalse(any(entry["line"] == "done" for entry in entries))
@@ -299,10 +306,12 @@ class RemoteClientTests(unittest.TestCase):
             time.sleep(0.05)
         self.assertFalse(process_running(pid))
 
-    def test_sigterm_is_forwarded_but_completion_remains_unconfirmed(self):
+    def test_sigterm_is_forwarded_cooperative_releases_and_strict_keeps_suspect(self):
         ready = self.root / "ready"
         source = ("import pathlib,signal,sys,time; signal.signal(signal.SIGTERM, lambda *_: sys.exit(23)); "
                   "pathlib.Path(sys.argv[1]).touch(); time.sleep(30)")
+        from switchyard.lease_db import LeaseStore
+        # Cooperative default forwards SIGTERM and releases cleanly once the local process group exits.
         child = self.spawn("lease", "run", "test-handheld", "--scope", "s", "--", sys.executable, "-c", source, str(ready))
         deadline = time.monotonic() + 20
         while not ready.exists() and child.poll() is None and time.monotonic() < deadline:
@@ -311,7 +320,17 @@ class RemoteClientTests(unittest.TestCase):
         child.send_signal(signal.SIGTERM)
         _, stderr = child.communicate(timeout=20)
         self.assertEqual(child.returncode, 23, stderr)
-        from switchyard.lease_db import LeaseStore
+        self.assertIsNone(LeaseStore(self.root / "state" / "leases").current("TESTHANDHELD"))
+        # Strict mode leaves the device suspect.
+        ready.unlink()
+        child = self.spawn("lease", "run", "test-handheld", "--scope", "s", "--strict", "--", sys.executable, "-c", source, str(ready))
+        deadline = time.monotonic() + 20
+        while not ready.exists() and child.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertTrue(ready.exists(), child.stderr.read() if child.poll() is not None else "not ready")
+        child.send_signal(signal.SIGTERM)
+        _, stderr = child.communicate(timeout=20)
+        self.assertEqual(child.returncode, 23, stderr)
         current = LeaseStore(self.root / "state" / "leases").current("TESTHANDHELD")
         self.assertEqual(current["status"], "suspect")
 

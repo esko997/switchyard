@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import random
 import re
 import sqlite3
 import stat
@@ -22,7 +23,19 @@ class LeaseBusy(RuntimeError):
 
 _ID = re.compile(r"[0-9a-f]{32}\Z")
 _LABEL = re.compile(r"[A-Z0-9]{1,64}\Z")
-_TERMINAL = {"released", "error", "completed", "broken", "cancelled", "failed"}
+_TERMINAL = {"released", "expired", "error", "completed", "broken", "cancelled", "failed"}
+_LOCK_RETRIES = 6
+_REQUIRED_TABLES = {"metadata", "leases", "grants", "blocks", "events"}
+_REQUIRED_TRIGGERS = {"events_no_update", "events_no_delete"}
+
+
+def _is_locked_error(error):
+    text = str(error).lower()
+    return "locked" in text or "busy" in text
+
+
+def _is_strict(value):
+    return bool(value.get("strict", True))
 
 
 def boot_id():
@@ -105,21 +118,61 @@ class LeaseStore:
             self.legacy_dirs = tuple(Path(path) for path in legacy_dir)
         self.legacy_paths = tuple(map(Path, legacy_paths))
         self._prepare()
-        with self._transaction(guard=False) as db:
-            for statement in (
-                "CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
-                "CREATE TABLE IF NOT EXISTS leases (lease_id TEXT PRIMARY KEY, label TEXT, state TEXT NOT NULL)",
-                "CREATE TABLE IF NOT EXISTS grants (label TEXT PRIMARY KEY, lease_id TEXT NOT NULL UNIQUE REFERENCES leases(lease_id))",
-                "CREATE TABLE IF NOT EXISTS blocks (label TEXT PRIMARY KEY, state TEXT NOT NULL)",
-                "CREATE TABLE IF NOT EXISTS events (sequence INTEGER PRIMARY KEY AUTOINCREMENT, label TEXT NOT NULL, state TEXT NOT NULL)",
-                "CREATE INDEX IF NOT EXISTS events_label ON events(label, sequence)",
-                "CREATE TRIGGER IF NOT EXISTS events_no_update BEFORE UPDATE ON events BEGIN SELECT RAISE(ABORT, 'lease events are append-only'); END",
-                "CREATE TRIGGER IF NOT EXISTS events_no_delete BEFORE DELETE ON events BEGIN SELECT RAISE(ABORT, 'lease events are append-only'); END",
-            ):
-                db.execute(statement)
-            if not allow_legacy:
-                self._guard(db)
-                self._reconcile(db)
+        self._init_schema(allow_legacy=allow_legacy)
+
+    def _connect(self):
+        db = sqlite3.connect(self.path, timeout=15, isolation_level=None)
+        db.execute("PRAGMA busy_timeout=15000")
+        db.execute("PRAGMA foreign_keys=ON")
+        db.execute("PRAGMA trusted_schema=OFF")
+        return db
+
+    def _ensure_wal(self):
+        for attempt in range(_LOCK_RETRIES):
+            db = self._connect()
+            try:
+                mode = db.execute("PRAGMA journal_mode").fetchone()
+                if mode and str(mode[0]).lower() == "wal":
+                    return
+                db.execute("PRAGMA journal_mode=WAL")
+                return
+            except sqlite3.OperationalError as error:
+                if not _is_locked_error(error) or attempt + 1 >= _LOCK_RETRIES:
+                    raise
+                time.sleep(0.05 * (attempt + 1) + random.uniform(0.0, 0.05))
+            finally:
+                db.close()
+
+    def _schema_ready(self):
+        db = self._connect()
+        try:
+            mode = db.execute("PRAGMA journal_mode").fetchone()
+            if not mode or str(mode[0]).lower() != "wal":
+                return False
+            tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            triggers = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='trigger'")}
+            return _REQUIRED_TABLES <= tables and _REQUIRED_TRIGGERS <= triggers
+        finally:
+            db.close()
+
+    def _init_schema(self, *, allow_legacy):
+        if not self._schema_ready():
+            self._ensure_wal()
+            def create(db):
+                for statement in (
+                    "CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+                    "CREATE TABLE IF NOT EXISTS leases (lease_id TEXT PRIMARY KEY, label TEXT, state TEXT NOT NULL)",
+                    "CREATE TABLE IF NOT EXISTS grants (label TEXT PRIMARY KEY, lease_id TEXT NOT NULL UNIQUE REFERENCES leases(lease_id))",
+                    "CREATE TABLE IF NOT EXISTS blocks (label TEXT PRIMARY KEY, state TEXT NOT NULL)",
+                    "CREATE TABLE IF NOT EXISTS events (sequence INTEGER PRIMARY KEY AUTOINCREMENT, label TEXT NOT NULL, state TEXT NOT NULL)",
+                    "CREATE INDEX IF NOT EXISTS events_label ON events(label, sequence)",
+                    "CREATE TRIGGER IF NOT EXISTS events_no_update BEFORE UPDATE ON events BEGIN SELECT RAISE(ABORT, 'lease events are append-only'); END",
+                    "CREATE TRIGGER IF NOT EXISTS events_no_delete BEFORE DELETE ON events BEGIN SELECT RAISE(ABORT, 'lease events are append-only'); END",
+                ):
+                    db.execute(statement)
+            self._run_write(create, guard=False)
+        if not allow_legacy:
+            self._run_read(lambda db: None, guard=True, reconcile=True)
 
     def _prepare(self):
         self.directory.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -151,21 +204,59 @@ class LeaseStore:
     @contextmanager
     def _transaction(self, *, guard=True):
         self._prepare()
-        db = sqlite3.connect(self.path, timeout=10, isolation_level=None)
+        db = self._connect()
         try:
-            db.execute("PRAGMA synchronous=FULL")
-            db.execute("PRAGMA foreign_keys=ON")
-            db.execute("PRAGMA trusted_schema=OFF")
+            db.execute("PRAGMA synchronous=NORMAL")
             db.execute("BEGIN IMMEDIATE")
             if guard:
                 self._guard(db)
             yield db
             db.commit()
         except BaseException:
-            db.rollback()
+            if db.in_transaction:
+                db.rollback()
             raise
         finally:
             db.close()
+
+    def _run_write(self, action, *, guard=True):
+        for attempt in range(_LOCK_RETRIES):
+            try:
+                with self._transaction(guard=guard) as db:
+                    return action(db)
+            except sqlite3.OperationalError as error:
+                if not _is_locked_error(error) or attempt + 1 >= _LOCK_RETRIES:
+                    raise
+                time.sleep(0.05 * (attempt + 1) + random.uniform(0.0, 0.05))
+
+    def _run_read(self, action, *, guard=True, reconcile=True):
+        """Read from a WAL snapshot without taking a write lock unless reconciliation is needed."""
+        for attempt in range(_LOCK_RETRIES):
+            self._prepare()
+            db = self._connect()
+            try:
+                db.execute("BEGIN DEFERRED")
+                if guard:
+                    self._guard(db)
+                if reconcile and self._needs_reconcile(db):
+                    db.rollback()
+                    db.close()
+                    db = None
+                    self._run_write(self._reconcile, guard=guard)
+                    continue
+                result = action(db)
+                if db.in_transaction:
+                    db.rollback()
+                return result
+            except sqlite3.OperationalError as error:
+                if db is not None and db.in_transaction:
+                    db.rollback()
+                if not _is_locked_error(error) or attempt + 1 >= _LOCK_RETRIES:
+                    raise
+                time.sleep(0.05 * (attempt + 1) + random.uniform(0.0, 0.05))
+            finally:
+                if db is not None:
+                    db.close()
 
     def _has_legacy(self):
         if (any(self.directory.glob("*.json")) or any(self.directory.glob("*.jsonl"))
@@ -206,73 +297,104 @@ class LeaseStore:
         self._event(db, value["device"], "SUSPECT", value, cause=cause)
         return value
 
+    def _expire(self, db, value, cause):
+        db.execute("DELETE FROM grants WHERE label=? AND lease_id=?", (value["device"], value["lease_id"]))
+        value.update(status="expired", outcome="expired", reason=cause, released_at=self._now())
+        self._save(db, value)
+        self._event(db, value["device"], "EXPIRE", value, cause=cause)
+        return value
+
+    def _reconcile_cause(self, value, current_boot):
+        if value.get("suspect") or value.get("status") == "suspect":
+            return None
+        strict = _is_strict(value)
+        if value.get("expires_at") is not None:
+            try:
+                expiry = datetime.fromisoformat(value["expires_at"].replace("Z", "+00:00"))
+                if expiry.tzinfo is None:
+                    raise ValueError("Expiry must include timezone")
+                if expiry.timestamp() <= self.clock():
+                    return "lease expired without confirmed completion" if strict else "lease expired"
+            except (ValueError, TypeError, AttributeError, OverflowError):
+                return "lease expiry cannot be verified"
+        if not current_boot or value.get("boot_id") != current_boot:
+            return "holder boot identity changed or cannot be verified"
+        if not (value.get("detached") is True and value.get("mode") in {"hold", "attach"}):
+            if not isinstance(value.get("pid"), int) or value["pid"] <= 0 or value.get("pid_started") is None:
+                return "holder process identity cannot be verified"
+            if process_started(value["pid"]) != value["pid_started"]:
+                return "holder process exited or its identity changed"
+        return None
+
+    def _needs_reconcile(self, db):
+        rows = db.execute("SELECT l.state FROM grants g JOIN leases l ON l.lease_id=g.lease_id").fetchall()
+        if not rows:
+            return False
+        current_boot = boot_id()
+        return any(self._reconcile_cause(json.loads(raw), current_boot) is not None for (raw,) in rows)
+
     def _reconcile(self, db):
-        for (raw,) in db.execute("SELECT l.state FROM grants g JOIN leases l ON l.lease_id=g.lease_id").fetchall():
+        rows = db.execute("SELECT l.state FROM grants g JOIN leases l ON l.lease_id=g.lease_id").fetchall()
+        if not rows:
+            return
+        current_boot = boot_id()
+        for (raw,) in rows:
             value = json.loads(raw)
-            if value.get("suspect") or value.get("status") == "suspect":
-                continue
-            cause = None
-            if value.get("expires_at") is not None:
-                try:
-                    expiry = datetime.fromisoformat(value["expires_at"].replace("Z", "+00:00"))
-                    if expiry.tzinfo is None:
-                        raise ValueError("Expiry must include timezone")
-                    if expiry.timestamp() <= self.clock():
-                        cause = "lease expired without confirmed completion"
-                except (ValueError, TypeError, AttributeError, OverflowError):
-                    cause = "lease expiry cannot be verified"
+            cause = self._reconcile_cause(value, current_boot)
             if cause is None:
-                current_boot = boot_id()
-                if not current_boot or value.get("boot_id") != current_boot:
-                    cause = "holder boot identity changed or cannot be verified"
-                elif not (value.get("detached") is True and value.get("mode") == "hold"):
-                    if not isinstance(value.get("pid"), int) or value["pid"] <= 0 or value.get("pid_started") is None:
-                        cause = "holder process identity cannot be verified"
-                    elif process_started(value["pid"]) != value["pid_started"]:
-                        cause = "holder process exited or its identity changed"
-            if cause is not None:
+                continue
+            if _is_strict(value):
                 self._suspect(db, value, cause)
+            else:
+                self._expire(db, value, cause)
 
     def claim(self, state):
         value = dict(state)
         token, label = _id(value.get("lease_id")), _label(value.get("device"))
-        busy = None
-        with self._transaction() as db:
+        def action(db):
             self._reconcile(db)
             block = db.execute("SELECT state FROM blocks WHERE label=?", (label,)).fetchone()
             grant = db.execute("SELECT lease_id FROM grants WHERE label=?", (label,)).fetchone()
             if block:
-                busy = LeaseBusy(f"{label}: blocked pending operator attestation: {json.loads(block[0]).get('reason') or 'unknown outcome'}")
-            elif grant:
+                return None, LeaseBusy(f"{label}: blocked pending operator attestation: {json.loads(block[0]).get('reason') or 'unknown outcome'}")
+            if grant:
                 holder = self._read(db, grant[0])
-                busy = LeaseBusy(f"{label}: held by {holder.get('owner') or 'unknown owner'} ({holder.get('status')}; lease {grant[0]})")
-            else:
-                previous = db.execute("SELECT state FROM leases WHERE lease_id=?", (token,)).fetchone()
-                if previous:
-                    old = json.loads(previous[0])
-                    if old.get("device") not in (None, label) or old.get("status") not in ("starting", "acquiring"):
-                        raise ValueError("Lease ID already used")
-                    value = {**old, **value}
-                value.update(status="claimed", claimed_at=self._now())
-                value.setdefault("boot_id", boot_id())
-                if value.get("pid") == os.getpid() and value.get("pid_started") is None:
-                    value["pid_started"] = process_started(os.getpid())
-                db.execute("INSERT INTO leases(lease_id,label,state) VALUES (?,?,?) ON CONFLICT(lease_id) DO UPDATE SET label=excluded.label,state=excluded.state", (token, label, _json(value)))
-                db.execute("INSERT INTO grants(label,lease_id) VALUES (?,?)", (label, token))
-                self._event(db, label, "CLAIM", value)
+                return None, LeaseBusy(f"{label}: held by {holder.get('owner') or 'unknown owner'} ({holder.get('status')}; lease {grant[0]})")
+            merged = dict(value)
+            previous = db.execute("SELECT state FROM leases WHERE lease_id=?", (token,)).fetchone()
+            if previous:
+                old = json.loads(previous[0])
+                if old.get("device") not in (None, label) or old.get("status") not in ("starting", "acquiring"):
+                    raise ValueError("Lease ID already used")
+                merged = {**old, **merged}
+            merged.update(status="claimed", claimed_at=self._now())
+            merged.setdefault("boot_id", boot_id())
+            if merged.get("pid") == os.getpid() and merged.get("pid_started") is None:
+                merged["pid_started"] = process_started(os.getpid())
+            db.execute("INSERT INTO leases(lease_id,label,state) VALUES (?,?,?) ON CONFLICT(lease_id) DO UPDATE SET label=excluded.label,state=excluded.state", (token, label, _json(merged)))
+            db.execute("INSERT INTO grants(label,lease_id) VALUES (?,?)", (label, token))
+            self._event(db, label, "CLAIM", merged)
+            return merged, None
+        result, busy = self._run_write(action)
         if busy is not None:
             raise busy
-        return value
+        return result
 
     def read(self, lease_id):
         _id(lease_id)
-        with self._transaction() as db:
-            self._reconcile(db)
-            return self._read(db, lease_id)
+        return self._run_read(lambda db: self._read(db, lease_id))
+
+    def is_busy(self, label):
+        _label(label)
+        def action(db):
+            if db.execute("SELECT 1 FROM blocks WHERE label=?", (label,)).fetchone():
+                return True
+            return db.execute("SELECT 1 FROM grants WHERE label=?", (label,)).fetchone() is not None
+        return self._run_read(action)
 
     def update(self, lease_id, change, *, create=False):
         _id(lease_id)
-        with self._transaction() as db:
+        def action(db):
             if create:
                 if db.execute("SELECT 1 FROM leases WHERE lease_id=?", (lease_id,)).fetchone():
                     raise ValueError("Lease ID already exists")
@@ -302,29 +424,57 @@ class LeaseStore:
             if label is not None:
                 self._event(db, label, "UPDATE", value)
             return value
+        return self._run_write(action)
+
+    def expire_grace(self, lease_id, *, grace_seconds, cause):
+        """Convert a disconnected cooperative lease into a short-TTL grace window before auto-expiry."""
+        _id(lease_id)
+        _text(cause)
+        def action(db):
+            value = self._read(db, lease_id)
+            label = value.get("device")
+            grant = db.execute("SELECT lease_id FROM grants WHERE label=?", (label,)).fetchone()
+            if not grant or grant[0] != lease_id:
+                return value
+            if _is_strict(value):
+                return self._suspect(db, value, cause)
+            deadline = self.clock() + max(1.0, float(grace_seconds))
+            existing = value.get("expires_at")
+            if existing is not None:
+                try:
+                    existing_ts = datetime.fromisoformat(existing.replace("Z", "+00:00")).timestamp()
+                    deadline = min(deadline, existing_ts)
+                except (ValueError, TypeError, AttributeError, OverflowError):
+                    pass
+            value.update(detached=True, pid=None, pid_started=None,
+                         expires_at=datetime.fromtimestamp(deadline, timezone.utc).isoformat(),
+                         disconnected_at=self._now(), disconnect_cause=cause)
+            self._save(db, value)
+            self._event(db, label, "UPDATE", value, cause=cause)
+            return value
+        return self._run_write(action)
 
     def records(self):
-        with self._transaction() as db:
-            self._reconcile(db)
-            return [json.loads(row[0]) for row in db.execute("SELECT state FROM leases ORDER BY rowid")]
+        return self._run_read(lambda db: [json.loads(row[0]) for row in db.execute("SELECT state FROM leases ORDER BY rowid")])
 
     def current(self, label):
         _label(label)
-        with self._transaction() as db:
-            self._reconcile(db)
+        def action(db):
             row = db.execute("SELECT lease_id FROM grants WHERE label=?", (label,)).fetchone()
             return self._read(db, row[0]) if row else None
+        return self._run_read(action)
 
     def block(self, label):
         _label(label)
-        with self._transaction() as db:
+        def action(db):
             row = db.execute("SELECT state FROM blocks WHERE label=?", (label,)).fetchone()
             return json.loads(row[0]) if row else None
+        return self._run_read(action, reconcile=False)
 
     def suspect(self, lease_id, cause):
         _id(lease_id)
         _text(cause)
-        with self._transaction() as db:
+        def action(db):
             value = self._read(db, lease_id)
             label = value.get("device")
             grant = db.execute("SELECT lease_id FROM grants WHERE label=?", (label,)).fetchone()
@@ -338,24 +488,28 @@ class LeaseStore:
             elif not grant:
                 return value
             return self._suspect(db, value, cause)
+        return self._run_write(action)
 
     def finish(self, lease_id, *, reason, outcome="completed", details=None):
         _id(lease_id)
         _text(reason)
         _text(outcome)
-        with self._transaction() as db:
+        def action(db):
             value = self._read(db, lease_id)
             removed = db.execute("DELETE FROM grants WHERE label=? AND lease_id=?", (value.get("device"), lease_id)).rowcount
             if not removed and value.get("status") not in {"starting", "acquiring"}:
                 return False
-            value.update(status="released", outcome=outcome, reason=reason, released_at=self._now())
+            event_name = "EXPIRE" if outcome == "expired" else "RELEASE"
+            status_name = "expired" if outcome == "expired" else "released"
+            value.update(status=status_name, outcome=outcome, reason=reason, released_at=self._now())
             if details is not None:
                 value["details"] = details
                 if isinstance(details, dict):
                     value.update({key: details[key] for key in ("error", "busy") if key in details})
             self._save(db, value)
-            self._event(db, value["device"], "RELEASE", value, details=details)
+            self._event(db, value["device"], event_name, value, details=details)
             return bool(removed)
+        return self._run_write(action)
 
     def break_device(self, label, *, reason, operator, attest_stopped=None, expected_id=None):
         _label(label)
@@ -365,7 +519,7 @@ class LeaseStore:
             _text(attest_stopped)
         if expected_id is not None:
             _id(expected_id)
-        with self._transaction() as db:
+        def action(db):
             row = db.execute("SELECT lease_id FROM grants WHERE label=?", (label,)).fetchone()
             token = row[0] if row else None
             if expected_id is not None and token != expected_id:
@@ -385,12 +539,13 @@ class LeaseStore:
             if attest_stopped is None:
                 db.execute("INSERT INTO blocks(label,state) VALUES (?,?) ON CONFLICT(label) DO UPDATE SET state=excluded.state", (label, _json(record)))
             return record
+        return self._run_write(action)
 
     def clear(self, label, *, operator, attest_stopped, expected_block):
         _label(label)
         _text(operator)
         _text(attest_stopped)
-        with self._transaction() as db:
+        def action(db):
             row = db.execute("SELECT state FROM blocks WHERE label=?", (label,)).fetchone()
             block = json.loads(row[0]) if row else None
             if block is None or expected_block is None or block != expected_block:
@@ -399,13 +554,14 @@ class LeaseStore:
                                  attestation=attest_stopped, break_at=block.get("at"), block_id=block.get("block_id"))
             db.execute("DELETE FROM blocks WHERE label=?", (label,))
             return record
+        return self._run_write(action)
 
     def rows(self, labels):
-        with self._transaction() as db:
-            self._reconcile(db)
+        for label in labels:
+            _label(label)
+        def action(db):
             rows = []
             for label, path in labels.items():
-                _label(label)
                 grant = db.execute("SELECT lease_id FROM grants WHERE label=?", (label,)).fetchone()
                 current = self._read(db, grant[0]) if grant else None
                 block = db.execute("SELECT state FROM blocks WHERE label=?", (label,)).fetchone()
@@ -416,7 +572,8 @@ class LeaseStore:
                 if current:
                     holders.append(_public(current, ("pid", "owner", "paseo_agent_id"))
                                    | {"verified": not current.get("suspect", False)})
-                    public_lease = _public(current, ("lease_id", "owner", "scope", "expires_at", "holder_unit"))
+                    public_lease = _public(current, ("lease_id", "owner", "scope", "expires_at", "holder_unit",
+                                                     "strict", "mode", "disconnected_at", "disconnect_cause"))
                     if current.get("suspect"):
                         public_lease.update(_public(current, ("suspect", "suspect_since", "suspect_cause")))
                 public_block = None
@@ -430,13 +587,16 @@ class LeaseStore:
                              "holders": holders, "switchyard_lease": public_lease, "current": public_lease,
                              "blocked": public_block, "last_entries": entries, "anomaly": None})
             return {"observed_at": self._now(), "authority": "sqlite", "ledgers": rows}
+        return self._run_read(action)
 
     def history(self, limit=100):
         if type(limit) is not int or not 1 <= limit <= 10000:
             raise ValueError("History limit must be 1-10000 per resource")
-        with self._transaction() as db:
-            return [json.loads(row[0]) for row in db.execute(
-                "SELECT state FROM (SELECT state,sequence,ROW_NUMBER() OVER (PARTITION BY label ORDER BY sequence DESC) AS n FROM events) WHERE n<=? ORDER BY sequence DESC", (limit,))]
+        return self._run_read(
+            lambda db: [json.loads(row[0]) for row in db.execute(
+                "SELECT state FROM (SELECT state,sequence,ROW_NUMBER() OVER (PARTITION BY label ORDER BY sequence DESC) AS n FROM events) WHERE n<=? ORDER BY sequence DESC", (limit,))],
+            reconcile=False,
+        )
 
     def import_legacy(self, rows, blocks, events):
         """Atomically import once; identical retries are harmless, changed retries fail.

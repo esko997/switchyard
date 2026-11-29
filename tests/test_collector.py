@@ -463,20 +463,29 @@ class ProcessAndLeaseTests(unittest.TestCase):
         self.assertIsNotNone(children[0].poll())
         self.assertTrue(children[0].stdout.closed)
 
-    def test_cancellation_preserves_suspect_reservation(self):
+    def test_cancellation_releases_readonly_observation_lease(self):
         with patch.object(collector, "_run", side_effect=KeyboardInterrupt):
             with self.assertRaises(KeyboardInterrupt):
                 collector.collect_host(self.remote, state_dir=self.state)
-        self.assertEqual(self.broker.store.current("TESTHOST")["status"], "suspect")
-        self.assertEqual([entry["event"] for entry in self.events()], ["CLAIM", "SUSPECT"])
+        self.assertIsNone(self.broker.store.current("TESTHOST"))
+        self.assertEqual([entry["event"] for entry in self.events()], ["CLAIM", "RELEASE"])
 
     def test_lease_refusal_does_not_spawn(self):
         with self.broker.hold("test-host", owner="test", scope="busy fixture", worktree=self.temp.name):
             before = self.events()
-            with patch.object(collector, "_run", side_effect=AssertionError("No transport while busy")):
-                with self.assertRaises(LeaseBusy):
-                    collector.collect_host(self.remote, state_dir=self.state)
+            for acquire in (True, False):
+                with self.subTest(acquire_lease=acquire), \
+                     patch.object(collector, "_run", side_effect=AssertionError("No transport while busy")):
+                    with self.assertRaises(LeaseBusy):
+                        collector.collect_host(self.remote, state_dir=self.state, acquire_lease=acquire)
             self.assertEqual(self.events(), before)
+
+    def test_background_monitor_mode_respects_busy_without_writing_lease_events(self):
+        output = json.dumps(snapshot()).encode()
+        with patch.object(collector, "_run", return_value=(0, output)):
+            self.assertEqual(collector.collect_host(self.remote, state_dir=self.state, acquire_lease=False)["host_id"], "test-host")
+        self.assertIsNone(self.broker.store.current("TESTHOST"))
+        self.assertEqual(self.events(), [])
 
     def collect_failed_ssh(self, diagnostic):
         original = collector.subprocess.Popen
@@ -498,19 +507,19 @@ class ProcessAndLeaseTests(unittest.TestCase):
         self.assertEqual(release["details"]["observation"], "failed")
         self.assertNotIn("Connection refused", json.dumps(self.events()))
 
-    def test_dropped_ssh_session_cannot_be_mistaken_for_clean_offline(self):
+    def test_dropped_ssh_session_during_readonly_observation_sanitizes_and_releases(self):
         error = self.collect_failed_ssh("Connection to fixture.test closed by remote host. private diagnostic\n")
         self.assertNotIn("private diagnostic", str(error))
-        self.assertEqual(self.broker.store.current("TESTHOST")["status"], "suspect")
-        self.assertNotIn("RELEASE", [entry["event"] for entry in self.events()])
+        self.assertIsNone(self.broker.store.current("TESTHOST"))
+        self.assertEqual(self.events()[-1]["event"], "RELEASE")
         self.assertNotIn("private diagnostic", json.dumps(self.events()))
 
-    def test_unexpected_transport_exception_keeps_host_suspect(self):
+    def test_unexpected_transport_exception_during_readonly_observation_releases_cleanly(self):
         with patch.object(collector, "_run", side_effect=OSError("private transport failure")):
             with self.assertRaises(collector.CollectionError):
                 collector.collect_host(self.remote, state_dir=self.state)
-        self.assertEqual(self.broker.store.current("TESTHOST")["status"], "suspect")
-        self.assertNotIn("RELEASE", [entry["event"] for entry in self.events()])
+        self.assertIsNone(self.broker.store.current("TESTHOST"))
+        self.assertEqual(self.events()[-1]["event"], "RELEASE")
         self.assertNotIn("private transport failure", json.dumps(self.events()))
 
     def test_success_receipt_in_release_includes_evidence(self):

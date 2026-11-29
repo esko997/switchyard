@@ -132,7 +132,7 @@ def create_mcp(
     def lease_hold(device: ID, scope: Annotated[str, Field(strict=True, min_length=1, max_length=512)],
                    ttl_minutes: Annotated[int, Field(strict=True, ge=1, le=120)] = 60,
                    owner: Annotated[str, Field(strict=True, min_length=1, max_length=512)] | None = None) -> dict[str, Any]:
-        """Reserve a device for multi-step work and return connection hints and a deadline. Release after confirmed completion. A missed deadline keeps it reserved. This does not authorize access."""
+        """Reserve a device for multi-step work and return connection hints and a deadline. Release as soon as done; cooperative holds auto-expire at their deadline. This does not authorize access."""
         if remote:
             # The control host cannot observe the owning agent's process.
             return service.agent_leases().hold(device, scope=scope, ttl=ttl_minutes * 60, owner=owner, detached=True,

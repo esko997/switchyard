@@ -161,8 +161,8 @@ class LeaseBreakTests(unittest.TestCase):
             self.clear(confirm=confirm)
         self.assertEqual(self.manager.states.block("TESTHANDHELD")["reason"], "new evidence")
 
-    def test_dead_holder_and_restart_do_not_implicitly_attest_stop(self):
-        state = self.claim()
+    def test_dead_holder_and_restart_do_not_implicitly_attest_stop_when_strict(self):
+        state = self.manager._claim(self.manager._new("test-handheld", "fixture operation", "Fixture", None, "hold", 600, strict=True))
         self.manager.states.update(state["lease_id"], lambda value: value.update(pid=999999999, pid_started=1))
         self.assertEqual(self.manager.states.current("TESTHANDHELD")["status"], "suspect")
         result = self.break_()

@@ -119,7 +119,7 @@ class HostKeysTests(unittest.TestCase):
         self.assertIsNone(LeaseStore(self.state / "leases").current("FIXTURE"))
         self.assertEqual([entry["event"] for entry in broker.store.history()], ["RELEASE", "CLAIM"])
 
-    def test_unexpected_scan_interruptions_keep_durable_reservation_suspect(self):
+    def test_unexpected_scan_interruptions_sanitize_and_release_readonly_lease(self):
         for index, failure in enumerate((KeyboardInterrupt(), OSError("private scan diagnostic"))):
             state = self.state / str(index)
             expected = KeyboardInterrupt if isinstance(failure, KeyboardInterrupt) else collector.CollectionError
@@ -127,8 +127,8 @@ class HostKeysTests(unittest.TestCase):
                  patch.object(collector, "_run", side_effect=failure), self.assertRaises(expected):
                 collector.scan_host_key(self.config, address="fixture.test", port=22, state_dir=state)
             store = LeaseStore(state / "leases")
-            self.assertEqual(store.current("FIXTURE")["status"], "suspect")
-            self.assertNotIn("RELEASE", [entry["event"] for entry in store.history()])
+            self.assertIsNone(store.current("FIXTURE"))
+            self.assertEqual([entry["event"] for entry in store.history()], ["RELEASE", "CLAIM"])
             self.assertNotIn("private scan diagnostic", str(store.history()))
 
     def test_completed_scan_without_usable_key_releases_reservation(self):

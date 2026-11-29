@@ -165,6 +165,45 @@ class AgentsHTTPTests(unittest.TestCase):
         self.assertEqual(self.post("/api/hosts/paseo", self.payload(expected_revision="stale"))[0], 400)
         self.assertEqual(self.post("/api/hosts/paseo", self.payload())[0], 200)
 
+    def test_operator_lock_break_and_clear_http_routes(self):
+        from switchyard.agent_leases import AgentLeases
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            manager = AgentLeases(hosts=("test-handheld",), state_dir=root / "state", ledger_dir=root / "meta")
+            self.fixture.agent_leases = lambda: manager
+            # Hold a strict lease and mark it suspect.
+            held = manager.hold("test-handheld", scope="fixture", detached=True, strict=True)
+            manager.states.suspect(held["lease_id"], "disconnected")
+            # Wrong confirmation label fails with 400.
+            status, body = self.post("/api/locks/TESTHANDHELD/clear",
+                                     {"attest_stopped": "checked idle", "confirm_device": "WRONG"})
+            self.assertEqual(status, 400)
+            self.assertIn("Not confirmed", body["error"])
+            # Exact label clears the suspect lease.
+            status, body = self.post("/api/locks/TESTHANDHELD/clear",
+                                     {"attest_stopped": "checked idle", "confirm_device": "TESTHANDHELD"})
+            self.assertEqual(status, 200)
+            self.assertEqual(body["status"], "cleared")
+            self.assertIsNone(manager.states.current("TESTHANDHELD"))
+            # Break an active lease with attestation frees it directly.
+            manager.hold("test-handheld", scope="active", detached=True)
+            status, body = self.post("/api/locks/TESTHANDHELD/break",
+                                     {"reason": "stuck", "attest_stopped": "verified gone", "confirm_device": "TESTHANDHELD"})
+            self.assertEqual(status, 200)
+            self.assertEqual((body["status"], body["blocked"]), ("broken", False))
+            self.assertIsNone(manager.states.current("TESTHANDHELD"))
+            # Break without attestation blocks until cleared.
+            manager.hold("test-handheld", scope="active2", detached=True)
+            status, body = self.post("/api/locks/TESTHANDHELD/break",
+                                     {"reason": "investigating", "confirm_device": "TESTHANDHELD"})
+            self.assertEqual(status, 200)
+            self.assertTrue(body["blocked"])
+            status, body = self.post("/api/locks/TESTHANDHELD/clear",
+                                     {"attest_stopped": "confirmed stopped", "confirm_device": "TESTHANDHELD"})
+            self.assertEqual(status, 200)
+            self.assertEqual(body["status"], "cleared")
+            self.assertIsNone(manager.states.block("TESTHANDHELD"))
+
 
 class AgentsMCPTests(unittest.IsolatedAsyncioTestCase):
     async def test_official_sdk_exposes_strict_read_only_metadata_tools(self):
@@ -219,8 +258,10 @@ class AgentsMarkupTests(unittest.TestCase):
         self.assertEqual(attributes["panel-agents"]["aria-labelledby"], "tab-agents")
         self.assertIn("hidden", attributes["panel-agents"])
         self.assertIn("hidden", attributes["paseo-editor"])
+        self.assertIn("hidden", attributes["lock-editor"])
         self.assertIn("disabled", attributes["save-paseo"])
-        for field in ("agents-list", "device-locks", "paseo-listen", "paseo-cli", "paseo-review", "agents-error", "paseo-error"):
+        for field in ("agents-list", "device-locks", "paseo-listen", "paseo-cli", "paseo-review",
+                      "lock-reason", "lock-attest", "lock-confirm", "submit-lock-action", "agents-error", "paseo-error", "lock-editor-error"):
             self.assertIn(field, attributes)
         self.assertEqual(attributes["agents-error"]["role"], "alert")
         self.assertEqual(attributes["paseo-error"]["role"], "alert")

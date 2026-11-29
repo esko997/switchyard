@@ -301,19 +301,19 @@ class LeaseAndTransportTests(Fixture):
         self.assertEqual(self.events()[-1]["event"], "RELEASE")
         self.assertEqual(self.events()[-1]["details"]["observation"], "failed")
 
-    def test_unexpected_preflight_cancellation_keeps_suspect_reservation(self):
+    def test_unexpected_preflight_cancellation_releases_passive_observation_lease(self):
         with patch.object(android, "_existing_server", side_effect=KeyboardInterrupt), \
              patch.object(android, "_run", side_effect=AssertionError("No adb")), self.assertRaises(KeyboardInterrupt):
             android.collect_host(self.config, state_dir=self.state)
-        self.assertEqual(self.broker.store.current("TESTHANDHELD")["status"], "suspect")
-        self.assertNotIn("RELEASE", [entry["event"] for entry in self.events()])
+        self.assertIsNone(self.broker.store.current("TESTHANDHELD"))
+        self.assertEqual(self.events()[-1]["event"], "RELEASE")
 
-    def test_transport_failure_is_sanitized_and_keeps_suspect_reservation(self):
+    def test_transport_failure_is_sanitized_and_releases_passive_observation_lease(self):
         with patch.object(android, "_existing_server"), patch.object(android, "_run", return_value=(1, b"raw-private-secret")), self.assertRaises(CollectionError) as error:
             android.collect_host(self.config, state_dir=self.state)
         self.assertNotIn("raw-private-secret", str(error.exception))
         self.assertNotIn("raw-private-secret", json.dumps(self.events()))
-        self.assertEqual(self.broker.store.current("TESTHANDHELD")["status"], "suspect")
+        self.assertIsNone(self.broker.store.current("TESTHANDHELD"))
 
     def test_real_local_fake_command_bounds_stdout_stderr_and_deadline(self):
         for stream, limit in (("stdout", android.MAX_STDOUT), ("stderr", android.MAX_STDERR)):
@@ -344,7 +344,7 @@ class LeaseAndTransportTests(Fixture):
         self.assertTrue(children[0].stdout.closed)
         self.assertTrue(children[0].stderr.closed)
 
-    def test_real_process_group_is_cleaned_before_marking_suspect(self):
+    def test_real_process_group_is_cleaned_before_releasing(self):
         child_file = self.root / "children"
         fake = self.root / "fake-adb"
         code = ("import os,subprocess,sys,time,signal\n"
@@ -355,20 +355,20 @@ class LeaseAndTransportTests(Fixture):
                 "time.sleep(10)\n")
         fake.write_text("#!" + sys.executable + "\n" + code)
         fake.chmod(0o700)
-        original = LeaseStore.suspect
-        def suspect(store, lease_id, cause):
+        original = LeaseStore.finish
+        def finish(store, lease_id, **kwargs):
             self.assertTrue(child_file.exists())
             for pid in map(int, child_file.read_text().split()):
                 with self.assertRaises(ProcessLookupError):
                     os.kill(pid, 0)
             self.assertEqual(store.current("TESTHANDHELD")["lease_id"], lease_id)
-            return original(store, lease_id, cause)
+            return original(store, lease_id, **kwargs)
         with patch.object(android, "SDK_ADB", fake), patch.object(android, "_existing_server"), \
-             patch.object(android, "DEADLINE_SECONDS", 0.5), patch.object(LeaseStore, "suspect", new=suspect), \
+             patch.object(android, "DEADLINE_SECONDS", 0.5), patch.object(LeaseStore, "finish", new=finish), \
              self.assertRaisesRegex(CollectionError, "deadline"):
             android.collect_host(self.config, state_dir=self.state)
-        self.assertEqual(self.broker.store.current("TESTHANDHELD")["status"], "suspect")
-        self.assertNotIn("RELEASE", [entry["event"] for entry in self.events()])
+        self.assertIsNone(self.broker.store.current("TESTHANDHELD"))
+        self.assertEqual(self.events()[-1]["event"], "RELEASE")
 
     def test_on_device_filters_run_against_only_isolated_fake_command_fixtures(self):
         awk = shutil.which("awk")

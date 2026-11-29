@@ -63,8 +63,8 @@ FORWARDED = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 
 USAGE = """usage: switchyard <command> ...   (remote client; the control host does the work)
 
-  lease run <device> --scope S [--wait N] [--owner O] -- CMD...   hold <device> for one command
-  lease hold <device> --scope S [--ttl 60m] [--wait N] [--owner O] multi-step hold (release it!)
+  lease run <device> --scope S [--wait N] [--owner O] [--strict] -- CMD...  hold <device> for one command
+  lease hold <device> --scope S [--ttl 60m] [--wait N] [--owner O] [--strict] multi-step hold (release it!)
   lease release <lease-id|device>     lease renew <lease-id> [--ttl 30m]
   lease status <device>               lease list [--json]
   hosts | fleet | definitions | operations [--id ID]                read-only state
@@ -302,6 +302,8 @@ def lease_run(config, arguments):
     options.add_argument("--scope", required=True)
     options.add_argument("--wait", type=float, default=0)
     options.add_argument("--owner")
+    options.add_argument("--strict", action="store_true",
+                         help="Fail closed: quarantine as suspect on signal, exit 255, or disconnect until operator attests")
     options.add_argument("--pass-lock-fd", action="store_true", help=argparse.SUPPRESS)
     args = options.parse_args(arguments[:delimiter])
     if args.pass_lock_fd:
@@ -313,6 +315,8 @@ def lease_run(config, arguments):
     remote = [config["switchyard"], "lease", "attach", args.device, "--scope", args.scope,
               "--wait", format(args.wait, "g"), "--heartbeat", format(HEARTBEAT_WINDOW, "g"), "--completion-proof",
               "--worktree", worktree(config), *origin_args(config)]
+    if args.strict:
+        remote.append("--strict")
     if args.owner:
         remote += ["--owner", args.owner]
     with Signals() as signals:
@@ -387,20 +391,31 @@ def lease_run(config, arguments):
             if lost:
                 break
         if lost:
-            print(f"switchyard: LEASE LOST on {device} ({lost}); terminating the local command and leaving "
-                  f"lease {lease_id} reserved until completion is confirmed.", file=sys.stderr)
+            note = (f"leaving lease {lease_id} reserved until completion is confirmed."
+                    if args.strict else f"lease {lease_id} will auto-expire after a short grace period.")
+            print(f"switchyard: LEASE LOST on {device} ({lost}); terminating the local command and {note}",
+                  file=sys.stderr)
             stop_command(child)
             close_connection(ssh, 5)
             return EXIT_LOST
         code = child.wait()
         exit_code = code if code >= 0 else 128 - code
-        if signals.received or code < 0 or code == EXIT_UNREACHABLE or group_alive(child.pid):
-            # Neither an SSH failure nor local process cleanup proves a remote command stopped.
-            stop_command(child)
-            close_connection(ssh, 5)
-            print(f"switchyard: completion on {device} is unconfirmed; lease {lease_id} stays reserved.",
-                  file=sys.stderr)
-            return exit_code or EXIT_LOST
+        if args.strict:
+            if signals.received or code < 0 or code == EXIT_UNREACHABLE or group_alive(child.pid):
+                # Strict mode: neither an SSH failure nor local process cleanup proves a remote command stopped.
+                stop_command(child)
+                close_connection(ssh, 5)
+                print(f"switchyard: completion on {device} is unconfirmed; lease {lease_id} stays reserved.",
+                      file=sys.stderr)
+                return exit_code or EXIT_LOST
+        else:
+            if signals.received or group_alive(child.pid):
+                stop_command(child)
+            if group_alive(child.pid):
+                close_connection(ssh, 5)
+                print(f"switchyard: local process group on {device} did not stop; lease {lease_id} will auto-expire after grace period.",
+                      file=sys.stderr)
+                return exit_code or EXIT_LOST
         # Claim ID still identifies this grant if the confirmation reply is lost.
         os.set_blocking(beat, True)
         try:
@@ -440,10 +455,14 @@ def lease(config, arguments):
         options.add_argument("--ttl", default="60m")
         options.add_argument("--wait", type=float, default=0)
         options.add_argument("--owner")
+        options.add_argument("--strict", action="store_true",
+                             help="Fail closed: quarantine as suspect on expiry instead of auto-expiring")
         args = options.parse_args(rest)
         # The owning agent runs elsewhere, so the authority cannot watch its local process.
         remote += [args.device, "--scope", args.scope, "--ttl", args.ttl, "--wait", format(args.wait, "g"),
                    "--detached", "--worktree", worktree(config), *origin_args(config)]
+        if args.strict:
+            remote.append("--strict")
         if args.owner:
             remote += ["--owner", args.owner]
     elif action == "release":

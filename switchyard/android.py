@@ -343,7 +343,7 @@ def collect_host(config: dict, *, state_dir=None) -> dict:
         config = validate_config(config)
         broker = LedgerBroker({config["host_id"]: Path(config["ledger"])}, state_dir=state_dir)
         with broker.hold(config["host_id"], owner="switchyard", scope="passive Android metadata; configured user-0 packages only",
-                         worktree=str(Path(__file__).resolve().parents[1])) as lease:
+                         worktree=str(Path(__file__).resolve().parents[1]), strict=False, ttl=60) as lease:
             outcome = "failed"
             try:
                 try:

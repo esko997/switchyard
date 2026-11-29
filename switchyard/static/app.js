@@ -74,6 +74,16 @@
     panel: byId("paseo-editor"), form: byId("paseo-form"), listen: byId("paseo-listen"), cli: byId("paseo-cli"),
     review: byId("paseo-review"), save: byId("save-paseo"), status: byId("paseo-status"), error: byId("paseo-error"),
   };
+  const lockEditor = {
+    panel: byId("lock-editor"), form: byId("lock-form"), title: byId("lock-editor-title"),
+    note: byId("lock-editor-note"), context: byId("lock-editor-context"),
+    reasonLabel: byId("lock-reason-label"), reason: byId("lock-reason"),
+    attestLabel: byId("lock-attest-label"), attest: byId("lock-attest"),
+    confirm: byId("lock-confirm"), submit: byId("submit-lock-action"),
+    status: byId("lock-editor-status"), error: byId("lock-editor-error"),
+  };
+  let lockDraft = null;
+  let lockPending = false;
   let agentsData = null;
   let agentsLoading = false;
   let agentsSignature = "";
@@ -920,27 +930,119 @@
       state.append(group("span", "authority is-granted", flag(), `Held by ${holders.map(holderLabel).join(", ") || "an unknown holder"}`));
       const started = holders.map((item) => item.started_at).filter(Boolean)[0];
       if (started) state.append(node("span", `Process started ${ageLabel(ageSeconds(started))}`, "row-sub"));
-      if (lease) state.append(node("span", lease.expires_at ? `Lease deadline ${clock(lease.expires_at)}` : "Lease ends when its command completes", "row-sub"));
+      if (lease) {
+        if (lease.disconnected_at && lease.expires_at) {
+          state.append(node("span", `Connection lost (${text(lease.disconnect_cause, "disconnected")}). Expires ${clock(lease.expires_at)}.`, "row-sub"));
+        } else {
+          state.append(node("span", lease.expires_at ? `Lease deadline ${clock(lease.expires_at)}` : "Lease ends when its command completes", "row-sub"));
+        }
+      }
       if (lease?.suspect) state.append(node("span", `Completion unconfirmed ${ageLabel(ageSeconds(lease.suspect_since))} (${text(lease.suspect_cause, "unknown cause")}). Device remains reserved.`, "row-attention"));
     } else if (lock.state === "free") state.append(node("span", lock.blocked ? "Free, but blocked" : "Free", "authority"));
     else state.append(group("span", "cell-state", lamp("dark"), sentence(text(lock.state, "unknown"))));
     if (lock.blocked) state.append(node("span", lock.blocked.error ? `Blocked: ${text(lock.blocked.error)}`
-      : `Blocked since a lease was broken ${ageLabel(ageSeconds(lock.blocked.at))} by ${text(lock.blocked.operator, "the operator")} (${text(lock.blocked.reason, "no reason given")}). New leases are refused until: switchyard lease clear ${text(lock.device).toLocaleLowerCase()} --attest-stopped "…"`, "row-attention"));
+      : `Blocked since a lease was broken ${ageLabel(ageSeconds(lock.blocked.at))} by ${text(lock.blocked.operator, "the operator")} (${text(lock.blocked.reason, "no reason given")}). Clear it here or with: switchyard lease clear ${text(lock.device).toLocaleLowerCase()} --attest-stopped "…"`, "row-attention"));
+    const eventVerb = { CLAIM: "Claimed", RELEASE: "Released", EXPIRE: "Expired", SUSPECT: "Unconfirmed", BREAK: "Broken", CLEAR: "Cleared" };
     const summary = group("span", "lock-summary", node("strong", text(lock.device), "lock-device"), node("span", hostNames, "lock-hosts"), state,
-      node("span", latest ? `${{ CLAIM: "Claimed", RELEASE: "Released" }[latest.event] || sentence(text(latest.event).toLocaleLowerCase())} ${ageLabel(ageSeconds(latest.at))} by ${text(latest.owner, "an unnamed owner")}` : "No lease events", "lock-ledger"),
+      node("span", latest ? `${eventVerb[latest.event] || sentence(text(latest.event).toLocaleLowerCase())} ${ageLabel(ageSeconds(latest.at))} by ${text(latest.owner, "an unnamed owner")}` : "No lease events", "lock-ledger"),
       lock.anomaly && node("span", text(lock.anomaly), "row-attention"));
     const body = node("div", undefined, "record-body");
+    const modeLabel = lease ? (lease.strict ? "Strict (manual clear on failure)" : "Cooperative (auto-expires)") : null;
     body.append(metadata([["Device label", text(lock.device)],
       ...(lease ? [["Switchyard lease", text(lease.lease_id)], ["Owner", text(lease.owner)], ["Scope", text(lease.scope)],
+        ["Policy", modeLabel],
         ["Deadline", lease.expires_at ? timestamp(lease.expires_at) : "When its command completes"],
         ["Holder unit", text(lease.holder_unit, "Foreground command")]] : []),
-      ...holders.map((item) => [holderLabel(item), `${text(item.cmdline)}\n${text(item.cwd)}\nStarted ${timestamp(item.started_at)}`])]),
-    node("h4", "Recent lease events"),
-    entries.length ? table(["Event", "When", "Owner", "Scope"], entries.slice().reverse().map((entry) => [text(entry.event), timestamp(entry.at), text(entry.owner), text(entry.scope, "")]))
-      : empty("No lease events available."));
+      ...holders.map((item) => [holderLabel(item), `${text(item.cmdline)}\n${text(item.cwd)}\nStarted ${timestamp(item.started_at)}`])]));
+    if (lock.state === "held" || lock.blocked) {
+      const actionMode = (lock.blocked || lease?.suspect) ? "clear" : "break";
+      const actionBtn = node("button", actionMode === "clear" ? "Clear lock" : "Break lock", "button secondary control-only");
+      actionBtn.type = "button";
+      actionBtn.dataset.focusKey = `manage-lock:${lock.device}`;
+      actionBtn.addEventListener("click", () => openLockEditor(lock, actionMode));
+      body.append(group("div", "body-actions", actionBtn));
+    }
+    body.append(node("h4", "Recent lease events"),
+      entries.length ? table(["Event", "When", "Owner", "Scope"], entries.slice().reverse().map((entry) => [text(entry.event), timestamp(entry.at), text(entry.owner), text(entry.scope, "")]))
+        : empty("No lease events available."));
     const details = disclosure(`lock:${lock.device}`, summary, body, "row-details lock-row");
     details.id = `lock-${lock.device}`;
     return details;
+  }
+  function lockEditorControls() {
+    const busy = lockPending || !lockDraft;
+    lockEditor.reason.disabled = busy;
+    lockEditor.attest.disabled = busy;
+    lockEditor.confirm.disabled = busy;
+    lockEditor.submit.disabled = busy || lockEditor.confirm.value.trim() !== (lockDraft?.device || "");
+    byId("close-lock-editor").disabled = lockPending;
+  }
+  function openLockEditor(lock, mode) {
+    if (lockPending) return;
+    selectTab("agents");
+    const device = text(lock.device);
+    const lease = lock.switchyard_lease;
+    lockDraft = { device, mode };
+    lockEditor.form.reset();
+    lockEditor.title.textContent = mode === "clear" ? `Clear lock on ${device}` : `Break lock on ${device}`;
+    lockEditor.note.textContent = mode === "clear"
+      ? "Clears this unconfirmed or blocked lock after you confirm the prior work stopped. Requires operator sign-in."
+      : "Fences the active lease. Fill in how you confirmed work stopped to free the device immediately, or leave it blank to keep the device blocked.";
+    lockEditor.reasonLabel.hidden = mode === "clear";
+    lockEditor.reason.required = mode === "break";
+    lockEditor.attest.required = mode === "clear";
+    lockEditor.confirm.placeholder = device;
+    lockEditor.submit.textContent = mode === "clear" ? "Clear lock" : "Break lock";
+    const rows = [["Device", device], ["State", text(lock.status || lock.state)]];
+    if (lease) {
+      rows.push(["Owner", text(lease.owner)], ["Scope", text(lease.scope)]);
+      if (lease.suspect_cause) rows.push(["Cause", text(lease.suspect_cause)]);
+    }
+    if (lock.blocked) rows.push(["Blocked reason", text(lock.blocked.reason)]);
+    lockEditor.context.replaceChildren(metadata(rows));
+    lockEditor.status.textContent = `Type ${device} below to confirm.`;
+    error(lockEditor.error, "");
+    lockEditor.panel.hidden = false;
+    lockEditorControls();
+    lockEditor.panel.scrollIntoView({ block: "nearest" });
+    (mode === "clear" ? lockEditor.attest : lockEditor.reason).focus({ preventScroll: true });
+  }
+  async function submitLockAction(event) {
+    event.preventDefault();
+    if (!lockDraft || lockPending) return;
+    const { device, mode } = lockDraft;
+    const confirmDevice = lockEditor.confirm.value.trim();
+    const attest = lockEditor.attest.value.trim();
+    const reason = lockEditor.reason.value.trim();
+    if (confirmDevice !== device) {
+      error(lockEditor.error, `Type ${device} to confirm.`);
+      return;
+    }
+    lockPending = true;
+    lockEditorControls();
+    error(lockEditor.error, "");
+    try {
+      const endpoint = mode === "clear"
+        ? `/api/locks/${encodeURIComponent(device)}/clear`
+        : `/api/locks/${encodeURIComponent(device)}/break`;
+      const payload = mode === "clear"
+        ? { attest_stopped: attest, confirm_device: confirmDevice }
+        : { reason, confirm_device: confirmDevice, ...(attest ? { attest_stopped: attest } : {}) };
+      const result = await api(endpoint, payload);
+      lockDraft = null;
+      lockEditor.form.reset();
+      lockEditor.panel.hidden = true;
+      byId("agents-status").textContent = result.blocked
+        ? `Lock on ${device} broken and blocked until cleared.`
+        : `Lock on ${device} cleared.`;
+      await loadAgents();
+    } catch (cause) {
+      error(lockEditor.error, cause.message);
+      lockEditor.status.textContent = "Action was not completed.";
+    } finally {
+      lockPending = false;
+      lockEditorControls();
+    }
   }
   const AGENT_ASPECTS = { running: "run", idle: "idle", closed: "done", error: "fail", failed: "fail" };
   function agentRow(agent) {
@@ -4939,6 +5041,21 @@
     paseoEditor.review.replaceChildren();
     paseoEditor.panel.hidden = true;
     paseoEditorControls();
+  });
+  lockEditor.form.addEventListener("submit", submitLockAction);
+  [lockEditor.reason, lockEditor.attest, lockEditor.confirm].forEach((field) => field.addEventListener("input", lockEditorControls));
+  byId("close-lock-editor").addEventListener("click", () => {
+    if (lockPending) return;
+    const device = lockDraft?.device;
+    lockDraft = null;
+    lockEditor.form.reset();
+    lockEditor.context.replaceChildren();
+    lockEditor.panel.hidden = true;
+    lockEditorControls();
+    if (device) {
+      const btn = Array.from(byId("device-locks").querySelectorAll("[data-focus-key]")).find((item) => item.dataset.focusKey === `manage-lock:${device}`);
+      btn?.focus();
+    }
   });
   byId("monitor-chip").addEventListener("click", () => {
     selectTab("hosts");

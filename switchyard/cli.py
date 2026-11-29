@@ -147,6 +147,8 @@ def main():
         sub.add_argument("--owner")
         sub.add_argument("--worktree")
         sub.add_argument("--wait", type=float, default=0)
+        sub.add_argument("--strict", action="store_true",
+                         help="Fail closed: quarantine as suspect on expiry, signal, or disconnect until operator attests")
         if action == "run":
             sub.add_argument("--pass-lock-fd", action="store_true", help=argparse.SUPPRESS)
             continue
@@ -252,11 +254,11 @@ def main():
             manager = service.agent_leases()
             if args.lease_command == "run":
                 raise SystemExit(manager.run(args.device, command_argv, scope=args.scope, owner=args.owner,
-                                             worktree=args.worktree, wait=args.wait, pass_lock_fd=args.pass_lock_fd))
+                                             worktree=args.worktree, wait=args.wait, pass_lock_fd=args.pass_lock_fd,
+                                             strict=args.strict))
             if args.lease_command == "attach":
                 # Claim line, then hold until the caller's `done` (see AgentLeases.attach). A heartbeat lease
-                # must outlive its SSH session if the connection drops (fail-closed `suspect`): leave the
-                # session's process group so teardown signals aimed at it cannot end the lease.
+                # leaves the session's process group so SSH teardown signals do not bypass clean grace/suspect handling.
                 if args.heartbeat is not None:
                     try:
                         os.setsid()
@@ -265,11 +267,12 @@ def main():
                 raise SystemExit(manager.attach(args.device, scope=args.scope, owner=args.owner, worktree=args.worktree,
                                                 wait=args.wait, agent_id=args.agent_id, origin_host=args.origin_host,
                                                 origin_user=args.origin_user, heartbeat=args.heartbeat,
-                                                completion_proof=args.completion_proof))
+                                                completion_proof=args.completion_proof, strict=args.strict))
             if args.lease_command == "hold":
                 result = manager.hold(args.device, scope=args.scope, owner=args.owner, worktree=args.worktree,
                                       ttl=ttl_seconds(args.ttl), wait=args.wait, detached=args.detached,
-                                      agent_id=args.agent_id, origin_host=args.origin_host, origin_user=args.origin_user)
+                                      agent_id=args.agent_id, origin_host=args.origin_host, origin_user=args.origin_user,
+                                      strict=args.strict)
             elif args.lease_command == "release":
                 result = manager.release(args.reference)
             elif args.lease_command == "renew":

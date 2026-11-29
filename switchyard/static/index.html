@@ -336,13 +336,28 @@
         <p id="agents-status" class="status-line" role="status"></p>
         <p id="agents-error" class="error-message" role="alert" hidden></p>
         <div class="section-heading minor"><h3>Device locks</h3><span id="locks-count" class="count"></span></div>
-        <p class="section-note">Switchyard reserves devices until completion is confirmed. A lost connection or missed deadline keeps the device reserved until recovery.</p>
+        <p class="section-note">Cooperative device locks expire automatically at their deadline. Strict locks stay reserved until cleared by an operator.</p>
         <div class="lock-head" aria-hidden="true"><span>Device</span><span>Host</span><span>State</span><span>Last lease event</span></div>
         <div id="device-locks" class="lock-list"><p class="empty-state">Loading lock state.</p></div>
         <div class="section-heading minor"><h3>Agents by host</h3></div>
         <div id="agents-list"><p class="empty-state">Loading agents.</p></div>
         </div>
-        <aside class="side-desk" aria-label="Paseo settings">
+        <aside class="side-desk" aria-label="Agent and lock actions">
+        <section id="lock-editor" class="side-panel host-editor" aria-labelledby="lock-editor-title" hidden>
+          <div class="side-head"><h3 id="lock-editor-title">Manage lock</h3><button id="close-lock-editor" class="button quiet" type="button">Close panel</button></div>
+          <p id="lock-editor-note" class="section-note">Operator recovery for a held, unconfirmed, or blocked device lock.</p>
+          <div id="lock-editor-context" class="selection-context"></div>
+          <form id="lock-form" class="operation-form">
+            <div class="operation-fields">
+              <label id="lock-reason-label" for="lock-reason">Reason for breaking<input id="lock-reason" maxlength="512" placeholder="e.g. session died or work finished"></label>
+              <label id="lock-attest-label" for="lock-attest">How you confirmed work stopped<input id="lock-attest" maxlength="512" placeholder="e.g. checked target host, process gone"></label>
+              <label for="lock-confirm">Type device label to confirm<input id="lock-confirm" maxlength="64" required></label>
+            </div>
+            <div class="shell-actions"><button id="submit-lock-action" class="button primary" type="submit">Clear lock</button></div>
+          </form>
+          <p id="lock-editor-status" class="status-line" role="status"></p>
+          <p id="lock-editor-error" class="error-message" role="alert" hidden></p>
+        </section>
         <section id="paseo-editor" class="side-panel host-editor" aria-labelledby="paseo-editor-title" hidden>
           <div class="side-head"><h3 id="paseo-editor-title">Enable Paseo</h3><button id="close-paseo-editor" class="button quiet" type="button">Close editor</button></div>
           <p class="section-note">Lets Switchyard read Paseo's agent list on this host. It does not start Paseo and does not contact the host now.</p>

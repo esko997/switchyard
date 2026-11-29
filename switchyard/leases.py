@@ -1,6 +1,7 @@
 """Context-managed access to the shared durable SQLite lease authority."""
 from contextlib import contextmanager
 from contextvars import ContextVar
+from datetime import datetime, timezone
 import math
 import os
 from pathlib import Path
@@ -23,11 +24,13 @@ def mark_uncertain(cause, resource=None):
     """Persist uncertainty before a translated/swallowed remote failure can look successful.
 
     A resource selects its broker name or canonical device label. Without one,
-    every enclosing lease is conservatively quarantined.
+    every enclosing strict lease is conservatively quarantined.
     """
     if not isinstance(cause, str) or not cause.strip():
         raise ValueError("Uncertainty requires a cause")
     for held in _HELD.get():
+        if not held["strict"]:
+            continue
         if not held["uncertainty"] and (resource is None or resource in (held["resource"], held["device"])):
             held["store"].suspect(held["lease_id"], cause)
             held["uncertainty"] = cause
@@ -41,12 +44,21 @@ class LedgerBroker:
                                 legacy_dir={path.parent for path in self.resources.values()},
                                 legacy_paths=self.resources.values())
 
+    def is_busy(self, resource: str) -> bool:
+        """Read-only check whether a device currently has an active lease or block."""
+        if resource not in self.resources:
+            raise ValueError("Unknown lease resource")
+        return self.store.is_busy(self.keys[resource])
+
     @contextmanager
     def hold(self, resource: str, *, owner: str, scope: str, worktree: str,
-             lease_id: str | None = None, metadata: dict | None = None, wait: float = 0) -> Iterator[dict]:
-        """Wait only for acquisition; a missing completion never expires a reservation."""
+             lease_id: str | None = None, metadata: dict | None = None, wait: float = 0,
+             strict: bool = True, ttl: float | None = None) -> Iterator[dict]:
+        """Acquire a lease. Strict leases fail closed; cooperative leases auto-expire on TTL/exit."""
         if not isinstance(wait, (int, float)) or isinstance(wait, bool) or not math.isfinite(wait) or not 0 <= wait <= 600:
             raise ValueError("Lease wait must be 0-600 seconds")
+        if ttl is not None and (not isinstance(ttl, (int, float)) or isinstance(ttl, bool) or not math.isfinite(ttl) or ttl <= 0):
+            raise ValueError("Lease TTL must be positive")
         if resource not in self.resources:
             raise ValueError("Unknown lease resource")
         for value in (owner, scope, worktree):
@@ -58,10 +70,13 @@ class LedgerBroker:
         token = lease_id or uuid.uuid4().hex
         label = self.keys[resource]
         pid = metadata.get("pid", os.getpid())
+        expires_at = metadata.get("expires_at")
+        if expires_at is None and ttl is not None:
+            expires_at = datetime.fromtimestamp(self.store.clock() + ttl, timezone.utc).isoformat()
         state = {**metadata, "lease_id": token, "device": label, "resource": resource,
                  "ledger": str(self.resources[resource]), "owner": owner, "scope": scope,
                  "worktree": worktree, "pid": pid, "pid_started": process_started(pid),
-                 "boot_id": boot_id(), "expires_at": metadata.get("expires_at")}
+                 "boot_id": boot_id(), "expires_at": expires_at, "strict": bool(strict)}
         deadline = time.monotonic() + wait
         while True:
             try:
@@ -72,7 +87,8 @@ class LedgerBroker:
                     raise
                 time.sleep(min(0.25, max(0.0, deadline - time.monotonic())))
         release = {}
-        held = {"store": self.store, "lease_id": token, "resource": resource, "device": label, "uncertainty": None}
+        held = {"store": self.store, "lease_id": token, "resource": resource, "device": label,
+                "uncertainty": None, "strict": bool(strict)}
         context = _HELD.set((*_HELD.get(), held))
         failed = None
         try:
@@ -84,7 +100,11 @@ class LedgerBroker:
             try:
                 if not held["uncertainty"]:
                     if failed is not None and "outcome" not in release:
-                        self.store.suspect(token, f"{type(failed).__name__}: lease context exited without confirmed completion")
+                        if strict:
+                            self.store.suspect(token, f"{type(failed).__name__}: lease context exited without confirmed completion")
+                        else:
+                            self.store.finish(token, reason=f"{type(failed).__name__}: released after error",
+                                              outcome="failed", details=release or None)
                     else:
                         self.store.finish(token, reason=release.get("reason", "completed"),
                                           outcome=release.get("outcome", "completed"), details=release or None)

@@ -390,6 +390,34 @@ class LeaseDatabaseTests(unittest.TestCase):
         self.assertEqual(self.store.current("HOSTA")["status"], "suspect")
         self.assertIsNone(self.store.current("HOSTB"))
 
+    def test_wal_mode_concurrent_readers_and_cooperative_auto_expiry(self):
+        with closing(sqlite3.connect(self.store.path)) as db:
+            mode = db.execute("PRAGMA journal_mode").fetchone()[0]
+        self.assertEqual(mode.lower(), "wal")
+        now = [100.0]
+        store = LeaseStore(self.root / "coop", clock=lambda: now[0])
+        value = state(strict=False, mode="hold", detached=True, pid=None, pid_started=None,
+                      expires_at=datetime.fromtimestamp(110, timezone.utc).isoformat())
+        store.claim(value)
+        self.assertTrue(store.is_busy("HOSTA"))
+        # Hold an open read transaction on the DB while writing another lease — WAL allows concurrent reads & writes.
+        reader = sqlite3.connect(store.path, isolation_level=None)
+        try:
+            reader.execute("BEGIN DEFERRED")
+            reader.execute("SELECT count(*) FROM events").fetchone()
+            other = state("HOSTB", strict=False, mode="hold", detached=True, pid=None, pid_started=None,
+                          expires_at=datetime.fromtimestamp(110, timezone.utc).isoformat())
+            store.claim(other)
+            self.assertTrue(store.is_busy("HOSTB"))
+        finally:
+            reader.rollback()
+            reader.close()
+        now[0] = 111.0
+        self.assertFalse(store.is_busy("HOSTA"))
+        self.assertIsNone(store.current("HOSTA"))
+        self.assertEqual(store.read(value["lease_id"])["status"], "expired")
+        self.assertTrue(any(e["event"] == "EXPIRE" and e["device"] == "HOSTA" for e in store.history()))
+
 
 if __name__ == "__main__":
     unittest.main()
