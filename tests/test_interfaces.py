@@ -78,6 +78,7 @@ TOOL_NAMES = {
     "token_show", "token_gate", "token_verify", "token_issue", "token_revoke",
     "enrollment_requests", "access_keys", "enrollment_approve",
     "artifact_publish", "artifact_list", "artifact_get", "artifact_delete",
+    "ai_quota_get", "ai_quota_report",
 }
 
 def read_fleet_event(response: http.client.HTTPResponse) -> dict:
@@ -1148,6 +1149,7 @@ class MCPInterfaceTests(unittest.IsolatedAsyncioTestCase):
                                 "deploy_pull_start", "deploy_pull_status",
                                 "register_application", "token_verify", "token_issue", "token_revoke", "enrollment_approve",
                                 "artifact_publish", "artifact_delete",
+                                "ai_quota_report",
                             })
                             self.assertIs(tool.annotations.openWorldHint, name in {
                                 "collect_host", "inspect_workload", "execute_operation", "shell", "inspect_fleet_keys", "execute_fleet_keys",

@@ -394,6 +394,11 @@ class Service:
         from .artifacts import ArtifactStore
         return ArtifactStore(self._state_dir)
 
+    def ai_quota(self):
+        """Fleet-wide passive AI model quota store."""
+        from .ai_quota import AiQuotaStore
+        return AiQuotaStore(self._state_dir)
+
     def lan_routes(self):
         """The operator may opt this catalog into managing one LAN gateway and DNS zone."""
         from .lan_route_config import load

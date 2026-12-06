@@ -70,6 +70,7 @@ USAGE = """usage: switchyard <command> ...   (remote client; the control host do
   hosts | fleet | definitions | operations [--id ID]                read-only state
   artifact publish <file|-> --title T [--project P] [--slug S] ...  publish HTML/artifact to Desk
   artifact list [--project P] [--tag T] | show <id> | delete <id>   manage stored artifacts
+  ai-quota show [--group G] | report <file|-> [--group G]           fleet-wide passive AI quotas
   mcp                                 stdio MCP server (switchyard-mcp on the control host)
 
   Without SSH trust to the control host (HTTPS with an enrolled key):
@@ -1203,6 +1204,47 @@ def artifact(config, arguments):
     return fail("usage: switchyard artifact publish <file|-> --title T [...] | list | show <id> | delete <id>")
 
 
+def ai_quota_cmd(config, arguments):
+    action, rest = (arguments[0], arguments[1:]) if arguments else ("", [])
+    if action == "show":
+        options = parser("ai-quota show")
+        options.add_argument("--group", default=None)
+        args = options.parse_args(rest)
+        remote_argv = [config["switchyard"], "ai-quota", "show"]
+        if args.group:
+            remote_argv += ["--group", args.group]
+        return passthrough(config, remote_argv)
+    if action == "report":
+        options = parser("ai-quota report")
+        options.add_argument("file", help="Path to sanitized report JSON, or - for stdin")
+        options.add_argument("--group", default=None)
+        args = options.parse_args(rest)
+        max_bytes = 64 * 1024
+        if args.file == "-":
+            raw = sys.stdin.buffer.read(max_bytes + 1)
+        else:
+            try:
+                with open(args.file, "rb") as stream:
+                    raw = stream.read(max_bytes + 1)
+            except OSError as error:
+                return fail(f"cannot read {args.file}: {error}")
+        if not raw:
+            return fail("AI quota report must not be empty")
+        if len(raw) > max_bytes:
+            return fail("AI quota report exceeds maximum size (64 KiB)")
+        remote_argv = [config["switchyard"], "ai-quota", "report", "-", *origin_args(config)]
+        if args.group:
+            remote_argv += ["--group", args.group]
+        try:
+            code = subprocess.run(ssh_argv(config, remote_argv), input=raw).returncode
+        except FileNotFoundError:
+            return fail("ssh is not installed", EXIT_UNREACHABLE)
+        if code == EXIT_UNREACHABLE:
+            fail(f"ssh to the control host {config['control']} failed (exit 255)", EXIT_UNREACHABLE)
+        return code
+    return fail("usage: switchyard ai-quota show [--group G] | report <file|-> [--group G]")
+
+
 HTTP_COMMANDS = {"enroll": enroll, "whoami": whoami, "unenroll": unenroll, "api": api, "http-lease": http_lease}
 
 
@@ -1218,9 +1260,9 @@ def main(argv=None):
             return HTTP_COMMANDS[command](rest)
         except HTTPFailure as error:
             return fail(error.message, error.code)
-    if command not in {"lease", "hosts", "fleet", "definitions", "operations", "artifact", "mcp"}:
+    if command not in {"lease", "hosts", "fleet", "definitions", "operations", "artifact", "ai-quota", "mcp"}:
         return fail(f"`{command}` is not available from a remote host. This client offers leases (lease run|hold|"
-                    "release|renew|status|list), read-only hosts|fleet|definitions|operations, artifact and mcp over SSH, and "
+                    "release|renew|status|list), read-only hosts|fleet|definitions|operations, artifact, ai-quota and mcp over SSH, and "
                     "enroll|whoami|api|http-lease|unenroll over HTTPS; run operations, shell and edits on the "
                     "control host.")
     config = load_config()
@@ -1228,6 +1270,8 @@ def main(argv=None):
         return lease(config, rest)
     if command == "artifact":
         return artifact(config, rest)
+    if command == "ai-quota":
+        return ai_quota_cmd(config, rest)
     if command == "mcp":
         if rest:
             return fail("mcp takes no arguments")

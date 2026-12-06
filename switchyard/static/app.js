@@ -87,6 +87,9 @@
   let agentsData = null;
   let agentsLoading = false;
   let agentsSignature = "";
+  let aiQuotaData = null;
+  let aiQuotaLoading = false;
+  let aiQuotaSignature = "";
   let workloadHostFilter = null;
   let paseoDraft = null;
   let paseoReviewed = null;
@@ -425,6 +428,7 @@
     hostEditorControls();
     paseoEditorControls();
     loadAgents();
+    loadAiQuota();
     sessionControls();
     loadAccess();
     // Host names may have changed; the first fleet read also loads the Playbooks tab if it is open.
@@ -1144,6 +1148,117 @@
       error(byId("agents-error"), cause.message);
       byId("agents-status").textContent = agentsData ? "Reload failed. Showing the last agents and lock state received." : "Agents and locks unavailable. Reload to try again.";
     } finally { agentsLoading = false; byId("refresh-agents").disabled = false; }
+  }
+  function quotaMeter(pct, { stale = false, resetReady = false } = {}) {
+    const cls = ["meter", "quota-meter"];
+    if (stale && resetReady) cls.push("is-reset-ready");
+    else if (stale) cls.push("is-stale");
+    else if (pct === null || pct === undefined) cls.push("is-unknown");
+    else if (pct <= 10) cls.push("is-crit");
+    else if (pct <= 25) cls.push("is-tight");
+    else cls.push("is-good");
+    const bar = node("span", "", cls.join(" "));
+    if (pct !== null && pct !== undefined) {
+      const fill = node("span", "", "meter-fill");
+      fill.style.setProperty("--v", String(Math.max(0, Math.min(1, Number(pct) / 100))));
+      bar.append(fill);
+    }
+    return bar;
+  }
+  function quotaProviderRow(provider) {
+    const stale = Boolean(provider.is_stale);
+    const resetReady = stale && Boolean(provider.reset_ready);
+    const pct = typeof provider.bar_pct === "number" ? provider.bar_pct : null;
+    const aspect = resetReady ? "caution" : (stale ? "halt" : (pct === null ? "dark" : (pct <= 10 ? "danger" : (pct <= 25 ? "caution" : "clear"))));
+    const lampTitle = resetReady
+      ? "Stale reading; reset window has passed"
+      : (stale ? "Stale reading (>2h old)" : (provider.state === "live" ? "Live quota reading" : "Cached quota reading"));
+    const titleBits = [
+      lamp(aspect, lampTitle),
+      node("span", text(provider.name, text(provider.id)), "record-name"),
+    ];
+    if (provider.subtitle && provider.subtitle !== provider.name) {
+      titleBits.push(node("span", `· ${provider.subtitle}`, "row-sub"));
+    }
+    const pctText = text(provider.bar_text, "—") + (provider.credits_compact ? ` · ${provider.credits_compact} cr` : "");
+    const statusParts = [];
+    if (resetReady) statusParts.push(`Reset passed · ${text(provider.last_seen_text, "stale")}`);
+    else if (stale) statusParts.push(`Stale · ${text(provider.last_seen_text, "")}`);
+    else if (provider.state === "live") statusParts.push("Live");
+    else statusParts.push(`Seen ${text(provider.last_seen_text, "recently")}`);
+    if (provider.source_host) statusParts.push(`via ${provider.source_host}`);
+
+    const summary = group("span", "quota-summary",
+      group("span", "quota-who", ...titleBits),
+      group("span", "quota-bar-wrap", quotaMeter(pct, { stale, resetReady }), node("span", pctText, `quota-pct${stale ? " is-stale" : ""}`)),
+      node("span", statusParts.join(" · "), `quota-source${resetReady ? " is-reset-ready" : ""}`),
+    );
+    const bodyItems = array(provider.items).map((item) => {
+      const itemPct = item.kind === "percent" && item.available && typeof item.remaining_pct === "number" ? item.remaining_pct : null;
+      const itemResetReady = resetReady && item.reset_passed === true;
+      const row = group("div", "quota-item",
+        group("div", "quota-item-head",
+          node("span", text(item.label, text(item.key)), "quota-item-label"),
+          node("span", text(item.display_value, "—"), `quota-item-val${stale ? " is-stale" : ""}`),
+        ),
+      );
+      if (item.kind === "percent" && item.available) {
+        row.append(quotaMeter(itemPct, { stale, resetReady: itemResetReady }));
+      }
+      if (item.note) row.append(node("span", item.note, "quota-item-note"));
+      return row;
+    });
+    const detail = group("div", "quota-items", ...(bodyItems.length ? bodyItems : [empty("No bucket details reported.")]));
+    return disclosure(`ai-quota:${provider.id}`, summary, detail, `record quota-row${stale ? " is-stale" : ""}${resetReady ? " is-reset-ready" : ""}`);
+  }
+  function renderAiQuota() {
+    const list = byId("ai-quota-list");
+    const countEl = byId("ai-quota-count");
+    if (!aiQuotaData) return;
+    const providers = array(aiQuotaData.providers);
+    const hosts = array(aiQuotaData.hosts);
+    const liveCount = providers.filter((p) => p.state === "live" && !p.is_stale).length;
+    const resetCount = providers.filter((p) => p.is_stale && p.reset_ready).length;
+    countEl.textContent = providers.length
+      ? [
+          `${providers.length} ${providers.length === 1 ? "provider" : "providers"}`,
+          liveCount ? `${liveCount} live` : null,
+          resetCount ? `${resetCount} reset passed` : null,
+          hosts.length ? `${hosts.length} ${hosts.length === 1 ? "host" : "hosts"}` : null,
+        ].filter(Boolean).join(", ")
+      : "";
+    rerender(list, () => {
+      const rows = providers.map(quotaProviderRow);
+      if (hosts.length) {
+        const names = hosts.map((h) => `${text(h.host_id)} (${text(h.last_reported_text, "recently")})`).join(", ");
+        const hostRows = hosts.map((h) => group("div", "quota-host-row",
+          node("span", text(h.host_id), "machine"),
+          node("span", array(h.providers).join(", ") || "—", "row-sub"),
+          node("span", `Reported ${text(h.last_reported_text, "recently")}`, "quota-source"),
+        ));
+        rows.push(disclosure("ai-quota-hosts", `Reporting hosts (${hosts.length}): ${names}`, group("div", "quota-hosts-list", ...hostRows), "record lock-free"));
+      }
+      list.replaceChildren(...(rows.length ? rows : [empty("No AI quota reports received yet. Run ai-quota-collect --sync-switchyard on an agent host.")]));
+    });
+  }
+  async function loadAiQuota() {
+    if (aiQuotaLoading || pageClosed || signedOut) return;
+    aiQuotaLoading = true;
+    error(byId("ai-quota-error"), "");
+    try {
+      const data = await api("/api/ai-quota");
+      if (!Array.isArray(data.providers)) throw new Error("AI quota response did not match expected format.");
+      const sig = JSON.stringify({ p: data.providers, h: data.hosts });
+      if (sig !== aiQuotaSignature) {
+        aiQuotaSignature = sig;
+        aiQuotaData = data;
+        renderAiQuota();
+      }
+    } catch (cause) {
+      error(byId("ai-quota-error"), cause.message);
+    } finally {
+      aiQuotaLoading = false;
+    }
   }
   function paseoEditorControls() {
     const stale = paseoReviewed && fleet?.registry_revision && paseoReviewed.fleetRevision !== fleet.registry_revision
@@ -5181,6 +5296,7 @@
     if (name === "playbooks" && fleet) loadPlaybooks(); else schedulePlaybookPoll();
     // LAN URLs are read each time their tab is shown, never before.
     if (name === "lan-urls" && fleet) loadLanUrls(); else scheduleLanPoll();
+    if (name === "agents" && fleet) loadAiQuota();
     if (name === "artifacts" && fleet) loadPublishedArtifacts();
   }
   // "/" jumps to the current view's filter, as in most consoles and code hosts.
@@ -5263,7 +5379,7 @@
     scheduleLanPoll();
   });
   ui.reload.addEventListener("click", () => loadFleet(true));
-  byId("refresh-agents").addEventListener("click", loadAgents);
+  byId("refresh-agents").addEventListener("click", () => { loadAgents(); loadAiQuota(); });
   paseoEditor.form.addEventListener("submit", reviewPaseo);
   [paseoEditor.listen, paseoEditor.cli].forEach((field) => field.addEventListener("input", () => {
     paseoReviewed = null;

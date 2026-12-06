@@ -7,7 +7,7 @@ import subprocess
 from pathlib import Path
 import sys
 
-from . import ansible_ops, artifacts, auth, deploy, tokens
+from . import ai_quota, ansible_ops, artifacts, auth, deploy, tokens
 from .core import Service
 from .leases import LeaseBusy
 
@@ -139,6 +139,7 @@ def main():
     deploy.register_cli(commands)
     tokens.register_cli(commands)
     artifacts.register_cli(commands)
+    ai_quota.register_cli(commands)
     lease = commands.add_parser("lease", help="Attributed canonical device leases for agent commands")
     leases = lease.add_subparsers(dest="lease_command", required=True)
     for action in ("run", "hold", "attach"):
@@ -209,7 +210,7 @@ def main():
         args.operations = args.operations or os.environ.get("SWITCHYARD_OPERATIONS")
     if not args.catalog and not (
         (args.command == "lease" and args.lease_command in {"_holder", "migrate"})
-        or args.command == "artifact"
+        or args.command in {"artifact", "ai-quota"}
     ):
         parser.error("--catalog is required (lease also accepts SWITCHYARD_CATALOG)")
     if args.command == "monitor" and args.cycles is not None and args.cycles < 1:
@@ -230,6 +231,10 @@ def main():
         if args.command == "artifact":
             from .core import state_root
             print(json.dumps(artifacts.run_cli(args, state_dir=state_root(args.state_dir)), indent=2))
+            return
+        if args.command == "ai-quota":
+            from .core import state_root
+            print(json.dumps(ai_quota.run_cli(args, state_dir=state_root(args.state_dir)), indent=2))
             return
         if args.command == "container-service":
             from .service_stack import serve_stack

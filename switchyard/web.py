@@ -32,6 +32,7 @@ from importlib.resources import files
 from pathlib import Path
 from typing import Any, Sequence
 
+from .ai_quota import DEFAULT_ACCOUNT_GROUP, MAX_HTTP_QUOTA_BODY_BYTES
 from .ansible_ops import DESK_LEASE_WAIT
 from .artifacts import MAX_HTTP_ARTIFACT_BODY_BYTES, response_headers_for
 from .auth import Auth, AuthError, Identity, key_summary
@@ -68,7 +69,7 @@ _CONTENT_TYPES = {"html": "text/html; charset=utf-8", "js": "text/javascript; ch
                   "png": "image/png", "ico": "image/x-icon"}
 SESSION_COOKIE = {True: "__Host-switchyard-session", False: "switchyard-session"}
 CSRF_HEADER = "X-Switchyard-CSRF"
-AUTHORITIES = ("public", "read", "lease", "operate", "desk", "operator", "self")
+AUTHORITIES = ("public", "read", "lease", "quota", "operate", "desk", "operator", "self")
 
 
 @dataclass(frozen=True)
@@ -173,6 +174,12 @@ ROUTES = (
           body_limit=MAX_SMALL_BODY_BYTES, empty_body=True),
     Route("GET", "/artifacts/{id}", "read", "_r_artifact_view"),
     Route("GET", "/artifacts/{id}/download", "read", "_r_artifact_download"),
+    # Fleet-wide passive AI model quota telemetry.
+    Route("GET", "/api/ai-quota", "read", "_r_ai_quota"),
+    Route("GET", "/api/ai-quota/{id}", "read", "_r_ai_quota"),
+    Route("POST", "/api/ai-quota", "quota", "_r_ai_quota_report", body_limit=MAX_HTTP_QUOTA_BODY_BYTES),
+    Route("POST", "/api/ai-quota/{id}/clear", "desk", "_r_ai_quota_clear",
+          body_limit=MAX_SMALL_BODY_BYTES, empty_body=True),
 )
 _COMPILED = [(route, route.pattern()) for route in ROUTES]
 
@@ -655,6 +662,9 @@ class _Handler(BaseHTTPRequestHandler):
                 raise AuthError(403, "HTTP leases need a lease key or the operator; on this host use `switchyard lease`")
             if kind == "key" and scope not in {"lease", "operate"}:
                 raise AuthError(403, f"A {scope} key cannot take leases")
+        elif level == "quota":
+            if kind == "key" and scope not in {"lease", "operate"}:
+                raise AuthError(403, f"A {scope} key cannot report AI quota")
         elif level == "operate":
             if kind == "key" and scope != "operate":
                 raise AuthError(403, f"A {scope} key cannot run operations")
@@ -804,6 +814,63 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _r_artifact_download(self, groups: tuple, data: None) -> None:
         self._serve_artifact(groups[0], download=True)
+
+    # ---- fleet-wide passive AI quota telemetry --------------------------------------------------
+
+    def _r_ai_quota(self, groups: tuple, data: None) -> None:
+        group = groups[0] if groups else DEFAULT_ACCOUNT_GROUP
+        try:
+            result = self.server.service.ai_quota().snapshot(account_group=group)
+        except ValueError as error:
+            raise AuthError(400, str(error)) from None
+        except OSError:
+            raise AuthError(503, "AI quota store is unavailable") from None
+        self._json(200, result)
+
+    def _r_ai_quota_report(self, groups: tuple, data: dict[str, Any]) -> None:
+        allowed = {"providers", "source_host", "account_group"}
+        if not {"providers"} <= set(data) <= allowed:
+            raise AuthError(400, "providers is required (optional: source_host, account_group)")
+        source_host = data.get("source_host")
+        if self.identity.kind == "key":
+            key = self.identity.key or {}
+            key_host = key.get("host_id")
+            key_hosts = list(key.get("hosts") or [])
+            allowed_hosts = {h for h in ([key_host] + key_hosts) if isinstance(h, str) and h}
+            if source_host is None:
+                source_host = key_host or (key_hosts[0] if len(key_hosts) == 1 else None)
+            if not source_host:
+                raise AuthError(400, "source_host is required")
+            if allowed_hosts and str(source_host).strip().lower() not in allowed_hosts:
+                raise AuthError(403, f"Key is not authorized to report AI quota for host {source_host!r}")
+        elif not source_host:
+            source_host = socket.gethostname().split(".")[0]
+        group = data.get("account_group") or DEFAULT_ACCOUNT_GROUP
+        try:
+            result = self.server.service.ai_quota().report(
+                data["providers"],
+                source_host=source_host,
+                account_group=group,
+            )
+        except ValueError as error:
+            raise AuthError(400, str(error)) from None
+        except OSError:
+            raise AuthError(503, "AI quota store is unavailable") from None
+        self._json(200, result)
+
+    def _r_ai_quota_clear(self, groups: tuple, data: dict[str, Any]) -> None:
+        if data:
+            raise AuthError(400, "clear takes no arguments")
+        try:
+            result = self.server.service.ai_quota().clear(groups[0])
+        except KeyError:
+            self.send_error(404)
+            return
+        except ValueError as error:
+            raise AuthError(400, str(error)) from None
+        except OSError:
+            raise AuthError(503, "AI quota store is unavailable") from None
+        self._json(200, result)
 
     def _r_lan_url_plan(self, groups: tuple, data: dict[str, Any]) -> None:
         try:

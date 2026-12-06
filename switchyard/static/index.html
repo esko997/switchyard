@@ -336,6 +336,10 @@
         <p class="section-note">Who is working where, and which devices they hold. Agent details are cached Paseo metadata, never prompts or transcripts. Lock state is read locally and takes no lease.</p>
         <p id="agents-status" class="status-line" role="status"></p>
         <p id="agents-error" class="error-message" role="alert" hidden></p>
+        <div class="section-heading minor"><h3>AI model quotas</h3><span id="ai-quota-count" class="count"></span></div>
+        <p class="section-note">Passive quota snapshots reported by agent hosts. Readings older than 2 hours turn grey and pulse amber once their last-known reset window passes.</p>
+        <p id="ai-quota-error" class="error-message" role="alert" hidden></p>
+        <div id="ai-quota-list" class="quota-list"><p class="empty-state">Loading AI quotas.</p></div>
         <div class="section-heading minor"><h3>Device locks</h3><span id="locks-count" class="count"></span></div>
         <p class="section-note">Cooperative device locks expire automatically at their deadline. Strict locks stay reserved until cleared by an operator.</p>
         <div class="lock-head" aria-hidden="true"><span>Device</span><span>Host</span><span>State</span><span>Last lease event</span></div>

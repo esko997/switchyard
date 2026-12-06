@@ -26,6 +26,7 @@ REMOTE_TOOLS = frozenset({
     "inventory", "fleet", "hosts", "device_locks", "agents", "operation_policy", "operation_receipts",
     "operation_receipt", "fleet_keys", "definition_inventory", "store_status", "lease_hold", "lease_release", "lease_renew",
     "artifact_publish", "artifact_list", "artifact_get", "artifact_delete",
+    "ai_quota_get", "ai_quota_report",
 })
 
 
@@ -581,6 +582,26 @@ def create_mcp(
             return service.artifacts().delete(artifact_id)
         except KeyError as error:
             raise ValueError(str(error)) from None
+
+    # ---- Fleet-wide passive AI model quotas (available on local and remote MCP) ----------------
+
+    @mcp.tool(annotations=annotations())
+    def ai_quota_get(
+        account_group: Annotated[str, Field(strict=True, min_length=1, max_length=64)] = "personal",
+    ) -> dict[str, Any]:
+        """Read merged fleet-wide passive AI model quota snapshots (Claude, Antigravity, Codex) with live reset rollover."""
+        return service.ai_quota().snapshot(account_group=account_group)
+
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False))
+    def ai_quota_report(
+        providers: list[dict[str, Any]],
+        source_host: Annotated[str, Field(strict=True, min_length=1, max_length=64)] | None = None,
+        account_group: Annotated[str, Field(strict=True, min_length=1, max_length=64)] = "personal",
+    ) -> dict[str, Any]:
+        """Report sanitized local passive AI quota snapshots to Switchyard (monotonic merge by quota_captured_at)."""
+        import socket
+        host = origin_host or source_host or socket.gethostname().split(".")[0]
+        return service.ai_quota().report(providers, source_host=host, account_group=account_group)
 
     return mcp
 
