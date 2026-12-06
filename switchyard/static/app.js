@@ -91,7 +91,7 @@
   let paseoDraft = null;
   let paseoReviewed = null;
   let paseoPending = false;
-  const tabs = ["workloads", "lan-urls", "hosts", "agents", "playbooks", "access", "migration", "receipts"];
+  const tabs = ["workloads", "lan-urls", "hosts", "agents", "artifacts", "playbooks", "access", "migration", "receipts"];
   const opened = new Set();
   const hostErrors = new Map();
   const staleOwners = new WeakMap();
@@ -433,6 +433,8 @@
     // LAN URLs are read when their tab is shown; workload names in an open list and editor follow the fleet.
     if (currentTab === "lan-urls" && !lan.data) loadLanUrls();
     else if (lan.data) renderLanUrls();
+    if (currentTab === "artifacts" && !pubArt.data) loadPublishedArtifacts();
+    else if (pubArt.data) renderPublishedArtifacts();
     window.scrollTo(...scroll);
     if (currentPlan) ui.proposalStatus.textContent = `${proposalSummary} The cache has updated since; run it again to use the latest data.`;
   }
@@ -2782,6 +2784,7 @@
     // Operator-only controls on the Playbooks tab follow the session.
     if (pb.list) renderPlaybooks();
     if (lan.data) renderLanUrls();
+    if (pubArt.data) renderPublishedArtifacts();
   }
   function showSignIn(message = "") {
     const blocking = auth?.login_required === true;
@@ -4925,8 +4928,235 @@
       button("Show in the Audit log", "quiet", null, () => { selectTab("receipts", true); refreshReceipts(); }))].filter(Boolean));
   }
 
+  // --- Published artifacts ---
+  const pubArtUi = {
+    list: byId("published-artifacts-list"), count: byId("published-artifacts-count"),
+    tabCount: byId("artifacts-tab-count"), search: byId("published-artifacts-search"),
+    project: byId("published-artifacts-project"), refresh: byId("refresh-published-artifacts"),
+    status: byId("published-artifacts-status"), error: byId("published-artifacts-error"),
+    panel: byId("artifact-preview-panel"), title: byId("artifact-preview-title"),
+    meta: byId("artifact-preview-meta"), open: byId("artifact-preview-open"),
+    download: byId("artifact-preview-download"), copy: byId("artifact-preview-copy"),
+    previewStatus: byId("artifact-preview-status"), frame: byId("artifact-preview-frame"),
+    close: byId("close-artifact-preview"),
+  };
+  const pubArt = { data: null, loading: false, selected: null, pendingId: null, confirmDelete: null, busyId: null, returnFocusKey: null };
+  function canMutateArtifacts() {
+    if (fleet?.read_only_view === true || signedOut) return false;
+    return !auth || auth.kind === "operator" || auth.kind === "local";
+  }
+  function artifactOriginLabel(item) {
+    const parts = [];
+    if (item.origin_host) parts.push(item.origin_host);
+    if (item.agent_id) parts.push(`agent ${item.agent_id}`);
+    else if (item.origin_user) parts.push(item.origin_user);
+    if (!parts.length && item.source) parts.push(item.source);
+    return parts.join(" · ") || "local";
+  }
+  function artifactViewUrl(item) {
+    return `/artifacts/${encodeURIComponent(item.id)}`;
+  }
+  function artifactDownloadUrl(item) {
+    return `/artifacts/${encodeURIComponent(item.id)}/download`;
+  }
+  function closeArtifactPreview(restoreFocus = false) {
+    const key = pubArt.returnFocusKey;
+    pubArt.selected = null;
+    pubArt.returnFocusKey = null;
+    pubArtUi.panel.hidden = true;
+    pubArtUi.frame.removeAttribute("src");
+    pubArtUi.previewStatus.textContent = "";
+    if (currentTab === "artifacts" && window.location.hash.startsWith("#artifacts/")) {
+      window.history.replaceState(null, "", "#artifacts");
+    }
+    if (restoreFocus && key) {
+      Array.from(pubArtUi.list.querySelectorAll("[data-focus-key]")).find((el) => el.dataset.focusKey === key)?.focus();
+    }
+  }
+  function openArtifactPreview(item, focusKey = null) {
+    pubArt.selected = item;
+    pubArt.returnFocusKey = focusKey;
+    const viewPath = artifactViewUrl(item);
+    const downloadPath = artifactDownloadUrl(item);
+    pubArtUi.title.textContent = text(item.title, item.id);
+    const metaParts = [
+      item.project ? `Project: ${item.project}` : null,
+      item.filename,
+      bytes(item.size_bytes),
+      `rev ${item.revision || 1}`,
+      artifactOriginLabel(item),
+    ].filter(Boolean);
+    pubArtUi.meta.textContent = metaParts.join(" · ");
+    pubArtUi.open.href = viewPath;
+    pubArtUi.download.href = downloadPath;
+    pubArtUi.previewStatus.textContent = "";
+    // Set src after revealing the panel so the frame lays out at full height.
+    pubArtUi.panel.hidden = false;
+    pubArtUi.frame.src = viewPath;
+    if (currentTab === "artifacts") {
+      window.history.replaceState(null, "", `#artifacts/${encodeURIComponent(item.id)}`);
+    }
+    pubArtUi.title.focus({ preventScroll: true });
+  }
+  async function copyArtifactLink(item, statusEl) {
+    const absolute = new URL(artifactViewUrl(item), window.location.origin).href;
+    try {
+      await navigator.clipboard.writeText(absolute);
+      statusEl.textContent = `Copied ${absolute}`;
+    } catch (cause) {
+      statusEl.textContent = absolute;
+    }
+  }
+  async function deletePublishedArtifact(item) {
+    if (pubArt.busyId || !canMutateArtifacts()) return;
+    pubArt.busyId = item.id;
+    error(pubArtUi.error, "");
+    pubArtUi.status.textContent = `Deleting ${text(item.title, item.id)}…`;
+    renderPublishedArtifacts();
+    try {
+      await api(`/api/artifacts/${encodeURIComponent(item.id)}/delete`, {});
+      if (pubArt.selected?.id === item.id) closeArtifactPreview(false);
+      pubArt.confirmDelete = null;
+      pubArtUi.status.textContent = `Deleted ${text(item.title, item.id)}.`;
+      await loadPublishedArtifacts(false);
+    } catch (cause) {
+      error(pubArtUi.error, cause.message);
+      pubArtUi.status.textContent = "";
+    } finally {
+      pubArt.busyId = null;
+      renderPublishedArtifacts();
+    }
+  }
+  function updateArtifactProjectOptions(projects) {
+    const previous = pubArtUi.project.value || "all";
+    pubArtUi.project.replaceChildren(
+      (() => { const opt = node("option", "All projects"); opt.value = "all"; return opt; })(),
+      ...strings(projects).map((project) => { const opt = node("option", project); opt.value = project; return opt; }),
+    );
+    pubArtUi.project.value = strings(projects).includes(previous) ? previous : "all";
+  }
+  function renderPublishedArtifacts() {
+    if (!pubArt.data) return;
+    const all = array(pubArt.data.artifacts).filter(record);
+    const totalCount = number(pubArt.data.total_count) ? pubArt.data.total_count : all.length;
+    pubArtUi.tabCount.textContent = String(totalCount);
+    pubArtUi.tabCount.hidden = totalCount === 0;
+    const query = pubArtUi.search.value.trim().toLocaleLowerCase();
+    const projectFilter = pubArtUi.project.value || "all";
+    const visible = all.filter((item) => {
+      if (projectFilter !== "all" && item.project !== projectFilter) return false;
+      if (!query) return true;
+      const haystack = [item.title, item.project, item.slug, item.filename, item.notes,
+        item.origin_host, item.origin_user, item.agent_id, ...strings(item.tags)].filter(Boolean).join(" ").toLocaleLowerCase();
+      return haystack.includes(query);
+    });
+    const totalLabel = number(pubArt.data.total_bytes) ? `, ${bytes(pubArt.data.total_bytes)} stored` : "";
+    pubArtUi.count.textContent = visible.length === all.length
+      ? `${all.length} ${all.length === 1 ? "artifact" : "artifacts"}${totalLabel}`
+      : `${visible.length} of ${all.length}`;
+    const canDelete = canMutateArtifacts();
+    rerender(pubArtUi.list, () => {
+      if (!all.length) {
+        pubArtUi.list.replaceChildren(empty("No artifacts published yet. Agents can publish HTML pages with the artifact_publish MCP tool or `switchyard artifact publish`."));
+        return;
+      }
+      if (!visible.length) {
+        pubArtUi.list.replaceChildren(empty("No artifacts match the current filter."));
+        return;
+      }
+      pubArtUi.list.replaceChildren(...visible.map((item) => {
+        const key = `artifact:${item.id}`;
+        const summary = group("span", "record-summary",
+          group("span", "cell-name",
+            node("span", text(item.title, item.id), "row-title"),
+            node("span", [item.project || "unassigned", item.filename, bytes(item.size_bytes), item.revision > 1 ? `rev ${item.revision}` : null].filter(Boolean).join(" · "), "row-sub"),
+          ),
+          node("span", artifactOriginLabel(item), "record-state"),
+          node("span", timestamp(item.updated_at), "record-state"),
+        );
+        const body = node("div", undefined, "record-body");
+        if (item.notes) body.append(node("p", item.notes, "section-note"));
+        const tags = strings(item.tags);
+        if (tags.length) {
+          body.append(group("div", "artifact-tags", ...tags.map((tag) => node("span", tag, "artifact-tag"))));
+        }
+        body.append(metadata([
+          ["ID", node("span", item.id, "machine")],
+          ...(item.slug ? [["Slug", node("span", item.project ? `${item.project}/${item.slug}` : item.slug, "machine")]] : []),
+          ["File", node("span", `${item.filename} (${item.content_type}, ${bytes(item.size_bytes)})`, "machine")],
+          ["Revision", String(item.revision || 1)],
+          ["Published from", artifactOriginLabel(item)],
+          ["Updated", timestamp(item.updated_at)],
+          ["Created", timestamp(item.created_at)],
+          ["SHA-256", node("span", text(item.sha256, "Unknown"), "machine")],
+        ]));
+        const downloadLink = node("a", "Download", "button secondary");
+        downloadLink.href = artifactDownloadUrl(item);
+        const copyBtn = button("Copy link", "quiet", `artifact-copy:${item.id}`, () => copyArtifactLink(item, pubArtUi.status));
+        const bodyActions = [downloadLink, copyBtn];
+        if (canDelete) {
+          const confirming = pubArt.confirmDelete === item.id;
+          const delBtn = button(
+            pubArt.busyId === item.id ? "Deleting…" : (confirming ? "Confirm delete" : "Delete"),
+            confirming ? "danger control-only" : "quiet control-only",
+            `artifact-delete:${item.id}`,
+            () => {
+              if (pubArt.confirmDelete === item.id) deletePublishedArtifact(item);
+              else { pubArt.confirmDelete = item.id; renderPublishedArtifacts(); }
+            },
+          );
+          delBtn.disabled = Boolean(pubArt.busyId);
+          bodyActions.push(delBtn);
+          if (confirming) {
+            bodyActions.push(button("Cancel", "quiet control-only", `artifact-cancel-delete:${item.id}`, () => {
+              pubArt.confirmDelete = null;
+              renderPublishedArtifacts();
+            }));
+          }
+        }
+        body.append(group("div", "body-actions", ...bodyActions));
+        const details = disclosure(key, summary, body, "record lan-row artifact-row");
+        const previewBtn = button("Preview", "secondary", `artifact-preview:${item.id}`, () => openArtifactPreview(item, `artifact-preview:${item.id}`));
+        const openLink = node("a", "Open", "button quiet");
+        openLink.href = artifactViewUrl(item);
+        openLink.target = "_blank";
+        openLink.rel = "noopener noreferrer";
+        return group("div", "artifact-row-wrap", details, group("div", "artifact-row-actions", previewBtn, openLink));
+      }));
+    });
+    if (pubArt.pendingId) {
+      const target = all.find((item) => item.id === pubArt.pendingId);
+      pubArt.pendingId = null;
+      if (target) openArtifactPreview(target);
+      else error(pubArtUi.error, "The linked artifact was not found.");
+    } else if (pubArt.selected) {
+      const refreshed = all.find((item) => item.id === pubArt.selected.id);
+      if (!refreshed) closeArtifactPreview(false);
+    }
+  }
+  async function loadPublishedArtifacts(announce = false) {
+    if (pubArt.loading || signedOut) return;
+    pubArt.loading = true;
+    pubArtUi.refresh.disabled = true;
+    error(pubArtUi.error, "");
+    if (announce) pubArtUi.status.textContent = "Reloading artifacts…";
+    try {
+      const data = await api("/api/artifacts");
+      pubArt.data = data;
+      updateArtifactProjectOptions(data.projects);
+      renderPublishedArtifacts();
+      if (announce) pubArtUi.status.textContent = `Loaded ${array(data.artifacts).length} artifacts.`;
+    } catch (cause) {
+      error(pubArtUi.error, cause.message);
+      if (!pubArt.data) pubArtUi.list.replaceChildren(empty("Could not load artifacts."));
+    } finally {
+      pubArt.loading = false;
+      pubArtUi.refresh.disabled = false;
+    }
+  }
+
   // --- Views ---
-  const TAB_TITLES = { workloads: "Workloads", "lan-urls": "LAN URLs", hosts: "Hosts", agents: "Agents", playbooks: "Playbooks", access: "Access", migration: "Cold migration", receipts: "Audit log" };
+  const TAB_TITLES = { workloads: "Workloads", "lan-urls": "LAN URLs", hosts: "Hosts", agents: "Agents", artifacts: "Artifacts", playbooks: "Playbooks", access: "Access", migration: "Cold migration", receipts: "Audit log" };
   let currentTab = "workloads";
   function selectTab(name, focus = false) {
     tabs.forEach((tab) => {
@@ -4951,12 +5181,13 @@
     if (name === "playbooks" && fleet) loadPlaybooks(); else schedulePlaybookPoll();
     // LAN URLs are read each time their tab is shown, never before.
     if (name === "lan-urls" && fleet) loadLanUrls(); else scheduleLanPoll();
+    if (name === "artifacts" && fleet) loadPublishedArtifacts();
   }
   // "/" jumps to the current view's filter, as in most consoles and code hosts.
   document.addEventListener("keydown", (event) => {
     const active = document.activeElement;
     if (event.key !== "/" || event.ctrlKey || event.metaKey || event.altKey || /^(INPUT|TEXTAREA|SELECT)$/.test(active?.tagName || "")) return;
-    const field = { workloads: ui.definedSearch, "lan-urls": lanUi.search, hosts: ui.hostSearch }[currentTab];
+    const field = { workloads: ui.definedSearch, "lan-urls": lanUi.search, hosts: ui.hostSearch, artifacts: pubArtUi.search }[currentTab];
     if (!field) return;
     event.preventDefault();
     field.focus();
@@ -4986,6 +5217,9 @@
     }
     if (name === "playbooks" && rest.length) {
       try { pb.pendingRun = decodeURIComponent(rest.join("/")); } catch (cause) { pb.pendingRun = null; }
+    }
+    if (name === "artifacts" && rest.length) {
+      try { pubArt.pendingId = decodeURIComponent(rest.join("/")); } catch (cause) { pubArt.pendingId = null; }
     }
     selectTab(name);
   };
@@ -5017,6 +5251,11 @@
   lanUi.approve.addEventListener("change", lanControls);
   lanUi.requestId.addEventListener("input", lanControls);
   lanUi.apply.addEventListener("click", applyLan);
+  pubArtUi.refresh.addEventListener("click", () => loadPublishedArtifacts(true));
+  pubArtUi.search.addEventListener("input", renderPublishedArtifacts);
+  pubArtUi.project.addEventListener("change", renderPublishedArtifacts);
+  pubArtUi.close.addEventListener("click", () => closeArtifactPreview(true));
+  pubArtUi.copy.addEventListener("click", () => { if (pubArt.selected) copyArtifactLink(pubArt.selected, pubArtUi.previewStatus); });
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) stopAccessPoll();
     else if (currentTab === "access" || pendingRequests().length) loadAccess();

@@ -389,6 +389,11 @@ class Service:
         from .deploy import DeployManager
         return DeployManager(self._broker, registry_hosts=lambda: self.hosts()["hosts"])
 
+    def artifacts(self):
+        """Stored static HTML pages and artifacts published by agents or the operator."""
+        from .artifacts import ArtifactStore
+        return ArtifactStore(self._state_dir)
+
     def lan_routes(self):
         """The operator may opt this catalog into managing one LAN gateway and DNS zone."""
         from .lan_route_config import load

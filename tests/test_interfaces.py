@@ -77,6 +77,7 @@ TOOL_NAMES = {
     "registered_applications", "registered_application", "register_application",
     "token_show", "token_gate", "token_verify", "token_issue", "token_revoke",
     "enrollment_requests", "access_keys", "enrollment_approve",
+    "artifact_publish", "artifact_list", "artifact_get", "artifact_delete",
 }
 
 def read_fleet_event(response: http.client.HTTPResponse) -> dict:
@@ -1146,6 +1147,7 @@ class MCPInterfaceTests(unittest.IsolatedAsyncioTestCase):
                                 "deploy_upgrade_plan",
                                 "deploy_pull_start", "deploy_pull_status",
                                 "register_application", "token_verify", "token_issue", "token_revoke", "enrollment_approve",
+                                "artifact_publish", "artifact_delete",
                             })
                             self.assertIs(tool.annotations.openWorldHint, name in {
                                 "collect_host", "inspect_workload", "execute_operation", "shell", "inspect_fleet_keys", "execute_fleet_keys",
@@ -1158,7 +1160,7 @@ class MCPInterfaceTests(unittest.IsolatedAsyncioTestCase):
                             self.assertIs(tool.annotations.destructiveHint, name in {
                                 "execute_operation", "shell", "execute_fleet_keys", "deploy_apply", "deploy_action", "undeploy_apply",
                                 "deploy_refresh_apply", "deploy_switch_apply",
-                                "token_issue", "token_revoke"})
+                                "token_issue", "token_revoke", "artifact_delete"})
                         self.assertIs(tools["collect_host"].annotations.idempotentHint, False)
                         self.assertEqual(tools["collect_host"].inputSchema["properties"]["host_id"]["enum"], ["source"])
                         self.assertEqual(set(tools["collect_host"].inputSchema["properties"]), {"host_id"})

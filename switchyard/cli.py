@@ -7,7 +7,7 @@ import subprocess
 from pathlib import Path
 import sys
 
-from . import ansible_ops, auth, deploy, tokens
+from . import ansible_ops, artifacts, auth, deploy, tokens
 from .core import Service
 from .leases import LeaseBusy
 
@@ -138,6 +138,7 @@ def main():
     ansible_ops.register_cli(commands)
     deploy.register_cli(commands)
     tokens.register_cli(commands)
+    artifacts.register_cli(commands)
     lease = commands.add_parser("lease", help="Attributed canonical device leases for agent commands")
     leases = lease.add_subparsers(dest="lease_command", required=True)
     for action in ("run", "hold", "attach"):
@@ -206,7 +207,10 @@ def main():
         args.catalog = args.catalog or os.environ.get("SWITCHYARD_CATALOG")
         args.collectors = args.collectors or os.environ.get("SWITCHYARD_COLLECTORS")
         args.operations = args.operations or os.environ.get("SWITCHYARD_OPERATIONS")
-    if not args.catalog and not (args.command == "lease" and args.lease_command in {"_holder", "migrate"}):
+    if not args.catalog and not (
+        (args.command == "lease" and args.lease_command in {"_holder", "migrate"})
+        or args.command == "artifact"
+    ):
         parser.error("--catalog is required (lease also accepts SWITCHYARD_CATALOG)")
     if args.command == "monitor" and args.cycles is not None and args.cycles < 1:
         parser.error("--cycles must be a positive integer")
@@ -222,6 +226,10 @@ def main():
         if args.command == "lease" and args.lease_command == "_holder":
             from .agent_leases import holder_main, state_root
             holder_main(args.state_dir or state_root(), args.lease_id)
+            return
+        if args.command == "artifact":
+            from .core import state_root
+            print(json.dumps(artifacts.run_cli(args, state_dir=state_root(args.state_dir)), indent=2))
             return
         if args.command == "container-service":
             from .service_stack import serve_stack

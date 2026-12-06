@@ -25,6 +25,7 @@ from .core import Service
 REMOTE_TOOLS = frozenset({
     "inventory", "fleet", "hosts", "device_locks", "agents", "operation_policy", "operation_receipts",
     "operation_receipt", "fleet_keys", "definition_inventory", "store_status", "lease_hold", "lease_release", "lease_renew",
+    "artifact_publish", "artifact_list", "artifact_get", "artifact_delete",
 })
 
 
@@ -522,6 +523,64 @@ def create_mcp(
     def ansible_receipts() -> Any:
         """List durable Ansible apply receipts (changed tasks, commit, status)."""
         return ansible().receipts()
+
+    # ---- Stored static HTML pages and artifacts (available on local and remote MCP) ------------
+
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False))
+    def artifact_publish(
+        title: Annotated[str, Field(strict=True, min_length=1, max_length=200)],
+        content: Annotated[str, Field(strict=True, min_length=1, max_length=7_500_000)],
+        filename: Annotated[str, Field(strict=True, min_length=1, max_length=128)] = "index.html",
+        project: Annotated[str, Field(strict=True, min_length=1, max_length=64)] | None = None,
+        slug: Annotated[str, Field(strict=True, min_length=1, max_length=64)] | None = None,
+        content_type: Annotated[str, Field(strict=True, min_length=1, max_length=64)] | None = None,
+        encoding: Annotated[str, Field(strict=True, json_schema_extra={"enum": ["utf-8", "base64"]})] = "utf-8",
+        notes: Annotated[str, Field(strict=True, min_length=1, max_length=4096)] | None = None,
+        tags: list[Annotated[str, Field(strict=True, min_length=1, max_length=48)]] | None = None,
+    ) -> dict[str, Any]:
+        """Publish a static HTML page or artifact to Switchyard's centralized Desk store (kept until deleted).
+        Provide a stable `slug` (optionally with `project`) to update the same URL across iterations.
+        HTML pages are served in a strict sandbox (no same-origin access to Switchyard).
+        For large files already on disk, prefer `switchyard artifact publish <file>` to avoid copying bytes through context."""
+        return service.artifacts().publish(
+            title=title,
+            content=content,
+            filename=filename,
+            content_type=content_type,
+            encoding=encoding,
+            project=project,
+            slug=slug,
+            notes=notes,
+            tags=tags,
+            origin_host=origin_host,
+            origin_user=origin_user,
+            agent_id=agent_id,
+            source="mcp",
+        )
+
+    @mcp.tool(annotations=annotations())
+    def artifact_list(
+        project: Annotated[str, Field(strict=True, min_length=1, max_length=64)] | None = None,
+        tag: Annotated[str, Field(strict=True, min_length=1, max_length=48)] | None = None,
+    ) -> dict[str, Any]:
+        """List stored artifacts and HTML pages in Switchyard (metadata only, newest first)."""
+        return service.artifacts().list(project=project, tag=tag)
+
+    @mcp.tool(annotations=annotations())
+    def artifact_get(artifact_id: ID) -> dict[str, Any]:
+        """Read metadata and URLs for one stored artifact by ID."""
+        try:
+            return service.artifacts().get(artifact_id)
+        except KeyError as error:
+            raise ValueError(str(error)) from None
+
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=False))
+    def artifact_delete(artifact_id: ID) -> dict[str, Any]:
+        """Permanently delete a stored artifact by ID."""
+        try:
+            return service.artifacts().delete(artifact_id)
+        except KeyError as error:
+            raise ValueError(str(error)) from None
 
     return mcp
 

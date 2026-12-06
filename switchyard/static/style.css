@@ -613,6 +613,20 @@ input[aria-invalid="true"], select[aria-invalid="true"] { border-color: var(--da
 .diff-del { background: var(--danger-wash); box-shadow: inset 3px 0 0 var(--danger); padding-left: .4rem; }
 .diff-hunk, .diff-file { color: var(--muted); }
 
+/* Published artifacts: list + sandboxed preview panel. */
+.artifacts-split:has(> .side-desk > .side-panel:not([hidden])) { grid-template-columns: minmax(22rem, 1fr) minmax(28rem, 1.35fr); }
+.button.danger { background: var(--danger); color: var(--paper); border-color: var(--danger); }
+.button.danger:hover:not(:disabled) { opacity: .9; }
+.artifact-row-wrap { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: start; border-top: 1px solid var(--rule); }
+.artifact-row-wrap:first-child { border-top: 0; }
+.artifact-row-wrap > .record { border-top: 0; }
+.artifact-row-actions { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem; padding: .6rem .9rem .6rem .25rem; }
+.artifact-row .record-state { font-size: .875rem; color: var(--muted); }
+.artifact-tags { display: flex; flex-wrap: wrap; gap: .3rem; margin: .4rem 0 .2rem; }
+.artifact-tag { font-size: .78rem; padding: .1rem .45rem; border: 1px solid var(--rule); border-radius: 999px; color: var(--muted); }
+.artifact-preview-actions { margin: .5rem 0 .75rem; }
+.artifact-preview-frame { display: block; width: 100%; height: 68vh; min-height: 28rem; border: 1px solid var(--rule); border-radius: 4px; background: #ffffff; }
+
 footer { border-top: 1px solid var(--rule); margin: 2.5rem var(--gutter) 0; padding: 1rem 0 1.75rem; display: flex; flex-wrap: wrap; gap: .4rem 1.5rem; justify-content: space-between; color: var(--muted); font-size: .875rem; }
 footer > span { font: 700 1rem/1.3 var(--display); letter-spacing: .02em; }
 .noscript-message { margin: 1.5rem; padding: 1rem; background: var(--danger-wash); color: var(--danger); border: 1px solid var(--danger); }
@@ -673,8 +687,8 @@ footer > span { font: 700 1rem/1.3 var(--display); letter-spacing: .02em; }
   #session-action { order: 2; }
   .search-label, .section-heading .state-label, .state-label select { width: 100%; }
   .legend { margin-left: 0; }
-  .roster.has-actions .roster-row, .host-row { grid-template-columns: minmax(0, 1fr); }
-  .row-actions { flex-direction: row; flex-wrap: wrap; padding: 0 1rem .9rem 2.35rem; }
+  .roster.has-actions .roster-row, .host-row, .artifact-row-wrap { grid-template-columns: minmax(0, 1fr); }
+  .row-actions, .artifact-row-actions { flex-direction: row; flex-wrap: wrap; padding: 0 1rem .9rem 2.35rem; }
   .row-details > .record-body { padding-left: 1rem; }
   .meters { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .metadata { grid-template-columns: minmax(0, 1fr); gap: .05rem; }

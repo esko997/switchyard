@@ -33,12 +33,16 @@ from pathlib import Path
 from typing import Any, Sequence
 
 from .ansible_ops import DESK_LEASE_WAIT
+from .artifacts import MAX_HTTP_ARTIFACT_BODY_BYTES, response_headers_for
 from .auth import Auth, AuthError, Identity, key_summary
 from .core import Service
 from .leases import LeaseBusy
 
 MAX_BODY_BYTES = 100 * 1024  # Includes JSON escaping for a 16 KiB script.
 MAX_SMALL_BODY_BYTES = 4096  # Login, enrollment and access decisions.
+DESK_CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; "
+            "connect-src 'self'; img-src 'self'; frame-src 'self'; base-uri 'none'; "
+            "frame-ancestors 'none'; form-action 'none'")
 MAX_HEADER_BYTES = 16384
 MAX_REQUEST_LINE_BYTES = 2048
 CONNECTION_TIMEOUT_SECONDS = 5.0
@@ -161,6 +165,14 @@ ROUTES = (
     Route("POST", "/api/ansible/apply", "operator", "_r_ansible_apply"),
     Route("POST", "/api/ansible/plans/{id}/record-manual", "operator", "_r_ansible_record_manual",
           body_limit=MAX_SMALL_BODY_BYTES),
+    # Stored static HTML pages and artifacts (sandboxed serving; never same-origin with Desk JS).
+    Route("GET", "/api/artifacts", "read", "_r_artifacts"),
+    Route("GET", "/api/artifacts/{id}", "read", "_r_artifact"),
+    Route("POST", "/api/artifacts", "desk", "_r_artifact_publish", body_limit=MAX_HTTP_ARTIFACT_BODY_BYTES),
+    Route("POST", "/api/artifacts/{id}/delete", "desk", "_r_artifact_delete",
+          body_limit=MAX_SMALL_BODY_BYTES, empty_body=True),
+    Route("GET", "/artifacts/{id}", "read", "_r_artifact_view"),
+    Route("GET", "/artifacts/{id}/download", "read", "_r_artifact_download"),
 )
 _COMPILED = [(route, route.pattern()) for route in ROUTES]
 
@@ -475,7 +487,9 @@ class _Handler(BaseHTTPRequestHandler):
         if len(lengths) > 1 or (lengths and (not lengths[0].isascii() or not lengths[0].isdecimal())):
             self.send_error(400, "invalid Content-Length")
             return False
-        if lengths and (len(lengths[0]) > 8 or int(lengths[0]) > MAX_BODY_BYTES):
+        matched_route, _ = match_route(self.command, self.path)
+        max_body = max(MAX_BODY_BYTES, matched_route.body_limit) if matched_route is not None else MAX_BODY_BYTES
+        if lengths and (len(lengths[0]) > 8 or int(lengths[0]) > max_body):
             self.send_error(413, "request body too large")
             return False
         self.body_length = int(lengths[0]) if lengths else 0
@@ -498,17 +512,24 @@ class _Handler(BaseHTTPRequestHandler):
         return False
 
     def end_headers(self) -> None:
+        csp = getattr(self, "_response_csp", None) or DESK_CSP
+        frame_options = getattr(self, "_response_frame_options", None) or "DENY"
+        self._response_csp = None
+        self._response_frame_options = None
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("X-Frame-Options", frame_options)
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("Cross-Origin-Resource-Policy", "same-origin")
-        self.send_header("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; connect-src 'self'; img-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'")
+        self.send_header("Content-Security-Policy", csp)
         self.send_header("Connection", "close")
         super().end_headers()
 
-    def _send(self, status: int, body: bytes, content_type: str, headers: Sequence[tuple[str, str]] = ()) -> None:
+    def _send(self, status: int, body: bytes, content_type: str, headers: Sequence[tuple[str, str]] = (), *,
+              csp: str | None = None, frame_options: str | None = None) -> None:
         self.close_connection = True
+        self._response_csp = csp
+        self._response_frame_options = frame_options
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
@@ -703,6 +724,86 @@ class _Handler(BaseHTTPRequestHandler):
         except ValueError as error:
             raise AuthError(409, str(error)) from None
         self._json(200, result)
+
+    # ---- stored artifacts (sandboxed static serving) -------------------------------------------
+
+    def _r_artifacts(self, groups: tuple, data: None) -> None:
+        try:
+            result = self.server.service.artifacts().list()
+        except OSError:
+            raise AuthError(503, "Artifact store is unavailable") from None
+        self._json(200, result)
+
+    def _r_artifact(self, groups: tuple, data: None) -> None:
+        try:
+            result = self.server.service.artifacts().get(groups[0])
+        except KeyError:
+            self.send_error(404)
+            return
+        except ValueError as error:
+            raise AuthError(400, str(error)) from None
+        except OSError:
+            raise AuthError(503, "Artifact store is unavailable") from None
+        self._json(200, result)
+
+    def _r_artifact_publish(self, groups: tuple, data: dict[str, Any]) -> None:
+        allowed = {"title", "content", "filename", "content_type", "encoding", "project", "slug", "notes", "tags"}
+        if not {"title", "content"} <= set(data) <= allowed:
+            raise AuthError(400, "title and content are required (optional: filename, content_type, encoding, project, slug, notes, tags)")
+        try:
+            result = self.server.service.artifacts().publish(
+                title=data["title"],
+                content=data["content"],
+                filename=data.get("filename"),
+                content_type=data.get("content_type"),
+                encoding=data.get("encoding", "utf-8"),
+                project=data.get("project"),
+                slug=data.get("slug"),
+                notes=data.get("notes"),
+                tags=data.get("tags"),
+                origin_user=self.identity.username if self.identity.kind == "operator" else None,
+                source="web",
+            )
+        except ValueError as error:
+            raise AuthError(400, str(error)) from None
+        except OSError:
+            raise AuthError(503, "Artifact store is unavailable") from None
+        self._json(201, result)
+
+    def _r_artifact_delete(self, groups: tuple, data: dict[str, Any]) -> None:
+        if data:
+            raise AuthError(400, "delete takes no arguments")
+        try:
+            result = self.server.service.artifacts().delete(groups[0])
+        except KeyError:
+            self.send_error(404)
+            return
+        except ValueError as error:
+            raise AuthError(400, str(error)) from None
+        except OSError:
+            raise AuthError(503, "Artifact store is unavailable") from None
+        self._json(200, result)
+
+    def _serve_artifact(self, artifact_id: str, *, download: bool) -> None:
+        try:
+            record, raw = self.server.service.artifacts().read_bytes(artifact_id)
+        except KeyError:
+            self.send_error(404)
+            return
+        except ValueError as error:
+            raise AuthError(400, str(error)) from None
+        except OSError:
+            raise AuthError(503, "Artifact store is unavailable") from None
+        content_type, csp, frame_options, extra = response_headers_for(
+            record["content_type"], record["filename"], download=download,
+        )
+        self._send(200, raw, content_type, extra, csp=csp, frame_options=frame_options)
+
+    def _r_artifact_view(self, groups: tuple, data: None) -> None:
+        self._serve_artifact(groups[0], download=False)
+
+    def _r_artifact_download(self, groups: tuple, data: None) -> None:
+        self._serve_artifact(groups[0], download=True)
 
     def _r_lan_url_plan(self, groups: tuple, data: dict[str, Any]) -> None:
         try:

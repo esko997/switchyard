@@ -20,6 +20,7 @@
         <button id="tab-lan-urls" role="tab" aria-controls="panel-lan-urls" aria-selected="false" tabindex="-1" type="button">LAN URLs</button>
         <button id="tab-hosts" role="tab" aria-controls="panel-hosts" aria-selected="false" tabindex="-1" type="button">Hosts</button>
         <button id="tab-agents" role="tab" aria-controls="panel-agents" aria-selected="false" tabindex="-1" type="button">Agents</button>
+        <button id="tab-artifacts" role="tab" aria-controls="panel-artifacts" aria-selected="false" tabindex="-1" type="button">Artifacts <span id="artifacts-tab-count" class="tab-count" hidden></span></button>
         <button id="tab-playbooks" role="tab" aria-controls="panel-playbooks" aria-selected="false" tabindex="-1" type="button">Playbooks <span id="run-badge" class="tab-count" hidden></span></button>
         <button id="tab-access" role="tab" aria-controls="panel-access" aria-selected="false" tabindex="-1" type="button" hidden>Access <span id="access-badge" class="tab-count tab-alert" hidden></span></button>
         <button id="tab-migration" role="tab" aria-controls="panel-migration" aria-selected="false" tabindex="-1" type="button">Cold migration</button>
@@ -372,6 +373,36 @@
           <p id="paseo-status" class="status-line" role="status"></p>
           <p id="paseo-error" class="error-message" role="alert" hidden></p>
         </section>
+        </aside>
+      </div>
+    </section>
+    <section id="panel-artifacts" role="tabpanel" aria-labelledby="tab-artifacts" hidden>
+      <div class="desk split artifacts-split">
+        <div class="desk-main">
+          <div class="section-heading">
+            <h2 id="artifacts-title" tabindex="-1">Artifacts</h2>
+            <span id="published-artifacts-count" class="count"></span>
+            <label class="search-label" for="published-artifacts-search"><span class="visually-hidden">Filter artifacts</span><input id="published-artifacts-search" type="search" placeholder="Filter by title, project, tag or host" autocomplete="off"><kbd aria-hidden="true">/</kbd></label>
+            <label class="state-label" for="published-artifacts-project"><span class="visually-hidden">Filter by project</span><select id="published-artifacts-project"><option value="all">All projects</option></select></label>
+            <button id="refresh-published-artifacts" class="button secondary" type="button">Reload</button>
+          </div>
+          <p class="section-note">Static HTML pages and files published by agents or the operator, kept until deleted. HTML previews run in a browser sandbox with no access to Switchyard.</p>
+          <p id="published-artifacts-status" class="status-line" role="status"></p>
+          <p id="published-artifacts-error" class="error-message" role="alert" hidden></p>
+          <div id="published-artifacts-list" class="lan-list"><p class="empty-state">Loading artifacts.</p></div>
+        </div>
+        <aside class="side-desk" aria-label="Artifact preview">
+          <section id="artifact-preview-panel" class="side-panel artifact-preview-panel" aria-labelledby="artifact-preview-title" hidden>
+            <div class="side-head"><h3 id="artifact-preview-title" tabindex="-1">Preview</h3><button id="close-artifact-preview" class="button quiet" type="button">Close preview</button></div>
+            <p id="artifact-preview-meta" class="section-note"></p>
+            <div class="shell-actions artifact-preview-actions">
+              <a id="artifact-preview-open" class="button primary" href="#" target="_blank" rel="noopener noreferrer">Open in new tab</a>
+              <a id="artifact-preview-download" class="button secondary" href="#">Download</a>
+              <button id="artifact-preview-copy" class="button quiet" type="button">Copy link</button>
+            </div>
+            <p id="artifact-preview-status" class="status-line" role="status"></p>
+            <iframe id="artifact-preview-frame" class="artifact-preview-frame" title="Sandboxed artifact preview" sandbox="allow-scripts allow-forms allow-downloads allow-popups"></iframe>
+          </section>
         </aside>
       </div>
     </section>

@@ -68,6 +68,8 @@ USAGE = """usage: switchyard <command> ...   (remote client; the control host do
   lease release <lease-id|device>     lease renew <lease-id> [--ttl 30m]
   lease status <device>               lease list [--json]
   hosts | fleet | definitions | operations [--id ID]                read-only state
+  artifact publish <file|-> --title T [--project P] [--slug S] ...  publish HTML/artifact to Desk
+  artifact list [--project P] [--tag T] | show <id> | delete <id>   manage stored artifacts
   mcp                                 stdio MCP server (switchyard-mcp on the control host)
 
   Without SSH trust to the control host (HTTPS with an enrolled key):
@@ -1135,6 +1137,72 @@ def http_lease(arguments):
     return fail(f"{action} answered {status}: {message}", EXIT_REFUSED)
 
 
+def artifact(config, arguments):
+    action, rest = (arguments[0], arguments[1:]) if arguments else ("", [])
+    if action == "publish":
+        options = parser("artifact publish")
+        options.add_argument("file", help="Path to local file, or - for stdin")
+        options.add_argument("--title", required=True)
+        options.add_argument("--project")
+        options.add_argument("--slug")
+        options.add_argument("--filename")
+        options.add_argument("--content-type")
+        options.add_argument("--notes")
+        options.add_argument("--tag", action="append", default=[])
+        args = options.parse_args(rest)
+        max_bytes = 5 * 1024 * 1024
+        if args.file == "-":
+            raw = sys.stdin.buffer.read(max_bytes + 1)
+            filename = args.filename or "index.html"
+        else:
+            try:
+                with open(args.file, "rb") as stream:
+                    raw = stream.read(max_bytes + 1)
+            except OSError as error:
+                return fail(f"cannot read {args.file}: {error}")
+            filename = args.filename or os.path.basename(args.file)
+        if not raw:
+            return fail("artifact content must not be empty")
+        if len(raw) > max_bytes:
+            return fail("artifact exceeds maximum size (5 MiB)")
+        remote_argv = [config["switchyard"], "artifact", "publish", "-", "--title", args.title,
+                       "--filename", filename, *origin_args(config)]
+        if args.project:
+            remote_argv += ["--project", args.project]
+        if args.slug:
+            remote_argv += ["--slug", args.slug]
+        if args.content_type:
+            remote_argv += ["--content-type", args.content_type]
+        if args.notes:
+            remote_argv += ["--notes", args.notes]
+        for tag in args.tag:
+            remote_argv += ["--tag", tag]
+        try:
+            code = subprocess.run(ssh_argv(config, remote_argv), input=raw).returncode
+        except FileNotFoundError:
+            return fail("ssh is not installed", EXIT_UNREACHABLE)
+        if code == EXIT_UNREACHABLE:
+            fail(f"ssh to the control host {config['control']} failed (exit 255)", EXIT_UNREACHABLE)
+        return code
+    if action == "list":
+        options = parser("artifact list")
+        options.add_argument("--project")
+        options.add_argument("--tag")
+        args = options.parse_args(rest)
+        remote_argv = [config["switchyard"], "artifact", "list"]
+        if args.project:
+            remote_argv += ["--project", args.project]
+        if args.tag:
+            remote_argv += ["--tag", args.tag]
+        return passthrough(config, remote_argv)
+    if action in {"show", "delete"}:
+        options = parser(f"artifact {action}")
+        options.add_argument("artifact_id")
+        args = options.parse_args(rest)
+        return passthrough(config, [config["switchyard"], "artifact", action, args.artifact_id])
+    return fail("usage: switchyard artifact publish <file|-> --title T [...] | list | show <id> | delete <id>")
+
+
 HTTP_COMMANDS = {"enroll": enroll, "whoami": whoami, "unenroll": unenroll, "api": api, "http-lease": http_lease}
 
 
@@ -1150,14 +1218,16 @@ def main(argv=None):
             return HTTP_COMMANDS[command](rest)
         except HTTPFailure as error:
             return fail(error.message, error.code)
-    if command not in {"lease", "hosts", "fleet", "definitions", "operations", "mcp"}:
+    if command not in {"lease", "hosts", "fleet", "definitions", "operations", "artifact", "mcp"}:
         return fail(f"`{command}` is not available from a remote host. This client offers leases (lease run|hold|"
-                    "release|renew|status|list), read-only hosts|fleet|definitions|operations and mcp over SSH, and "
+                    "release|renew|status|list), read-only hosts|fleet|definitions|operations, artifact and mcp over SSH, and "
                     "enroll|whoami|api|http-lease|unenroll over HTTPS; run operations, shell and edits on the "
                     "control host.")
     config = load_config()
     if command == "lease":
         return lease(config, rest)
+    if command == "artifact":
+        return artifact(config, rest)
     if command == "mcp":
         if rest:
             return fail("mcp takes no arguments")
