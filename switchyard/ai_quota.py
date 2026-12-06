@@ -357,6 +357,51 @@ def _evaluate_provider(
     }
 
 
+def _provider_regression_check(
+    incoming: dict[str, Any],
+    stored: dict[str, Any],
+    now: float,
+) -> tuple[str | None, bool]:
+    """Compare incoming vs stored percent buckets.
+
+    Returns (reject_reason_or_none, has_strictly_newer_window).
+    Prevents a stale idle terminal on any host from regressing the fleet store
+    back to an older reset cycle or lagging usage within the same active window.
+    """
+    stored_by_key = {
+        it["key"]: it
+        for it in (stored.get("items") or [])
+        if isinstance(it, dict) and it.get("kind") == "percent" and it.get("available")
+    }
+    any_newer_window = False
+    same_window_lag = False
+    for it in (incoming.get("items") or []):
+        if not isinstance(it, dict) or it.get("kind") != "percent" or not it.get("available"):
+            continue
+        prev = stored_by_key.get(it.get("key"))
+        if not prev:
+            continue
+        in_reset = it.get("resets_at")
+        pv_reset = prev.get("resets_at")
+        in_rem = it.get("raw_remaining_pct")
+        pv_rem = prev.get("raw_remaining_pct")
+
+        if isinstance(pv_reset, (int, float)) and pv_reset > 0 and isinstance(in_reset, (int, float)) and in_reset > 0:
+            if in_reset < pv_reset - 60.0:
+                return ("rejected_stale_window", False)
+            if pv_reset > now and in_reset <= now - 60.0:
+                return ("rejected_stale_window", False)
+            if in_reset > pv_reset + 60.0:
+                any_newer_window = True
+            elif abs(in_reset - pv_reset) <= 60.0 and pv_reset > now:
+                if isinstance(in_rem, (int, float)) and isinstance(pv_rem, (int, float)) and in_rem > pv_rem + 0.25:
+                    same_window_lag = True
+
+    if same_window_lag and not any_newer_window:
+        return ("rejected_stale_usage", False)
+    return (None, any_newer_window)
+
+
 class AiQuotaStore:
     """SQLite WAL store for monotonic fleet-wide AI quota telemetry."""
 
@@ -463,40 +508,71 @@ class AiQuotaStore:
                         results.append({"id": pid, "status": "skipped_unseen", "quota_captured_at": None})
                         continue
 
+                    # Guard against skewed future clocks locking out the fleet store
+                    max_allowed_ts = ts + 60.0
+                    if qcap > max_allowed_ts:
+                        qcap = max_allowed_ts
+                        prov["quota_captured_at"] = qcap
+                    if cap > max_allowed_ts:
+                        cap = max_allowed_ts
+                        prov["captured_at"] = cap
+
                     reported_ids.append(pid)
                     row = conn.execute(
-                        "SELECT quota_captured_at, captured_at, source_host FROM provider_quotas "
+                        "SELECT quota_captured_at, captured_at, source_host, payload_json FROM provider_quotas "
                         "WHERE account_group = ? AND provider_id = ?",
                         (group, pid),
                     ).fetchone()
 
-                    payload_blob = json.dumps(prov, separators=(",", ":"))
-                    if row is None or qcap > float(row["quota_captured_at"]) or (
-                        qcap == float(row["quota_captured_at"]) and cap > float(row["captured_at"])
-                    ):
-                        conn.execute(
-                            """
-                            INSERT INTO provider_quotas (
-                                account_group, provider_id, quota_captured_at, captured_at,
-                                source_host, reported_at, payload_json
-                            ) VALUES (?, ?, ?, ?, ?, ?, ?)
-                            ON CONFLICT(account_group, provider_id) DO UPDATE SET
-                                quota_captured_at = excluded.quota_captured_at,
-                                captured_at = excluded.captured_at,
-                                source_host = excluded.source_host,
-                                reported_at = excluded.reported_at,
-                                payload_json = excluded.payload_json
-                            """,
-                            (group, pid, qcap, cap, host, ts, payload_blob),
-                        )
-                        results.append({"id": pid, "status": "accepted", "quota_captured_at": qcap})
-                    else:
+                    newer_window = False
+                    reject_reason = None
+                    if row is not None:
+                        try:
+                            stored_payload = json.loads(row["payload_json"])
+                        except Exception:
+                            stored_payload = {}
+                        reject_reason, newer_window = _provider_regression_check(prov, stored_payload, ts)
+
+                    wants_update = (
+                        row is None
+                        or newer_window
+                        or qcap > float(row["quota_captured_at"])
+                        or (qcap == float(row["quota_captured_at"]) and cap > float(row["captured_at"]))
+                    )
+                    if row is not None and not wants_update:
                         results.append({
                             "id": pid,
                             "status": "kept_newer",
                             "quota_captured_at": float(row["quota_captured_at"]),
                             "stored_source_host": row["source_host"],
                         })
+                        continue
+                    if reject_reason is not None:
+                        results.append({
+                            "id": pid,
+                            "status": reject_reason,
+                            "quota_captured_at": float(row["quota_captured_at"]),
+                            "stored_source_host": row["source_host"],
+                        })
+                        continue
+
+                    payload_blob = json.dumps(prov, separators=(",", ":"))
+                    conn.execute(
+                        """
+                        INSERT INTO provider_quotas (
+                            account_group, provider_id, quota_captured_at, captured_at,
+                            source_host, reported_at, payload_json
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(account_group, provider_id) DO UPDATE SET
+                            quota_captured_at = excluded.quota_captured_at,
+                            captured_at = excluded.captured_at,
+                            source_host = excluded.source_host,
+                            reported_at = excluded.reported_at,
+                            payload_json = excluded.payload_json
+                        """,
+                        (group, pid, qcap, cap, host, ts, payload_blob),
+                    )
+                    results.append({"id": pid, "status": "accepted", "quota_captured_at": qcap})
 
                 conn.execute(
                     """

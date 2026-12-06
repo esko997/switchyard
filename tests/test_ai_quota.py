@@ -194,6 +194,43 @@ class AiQuotaStoreTests(unittest.TestCase):
         self.store.clear("claude", account_group="bot-pool")
         self.assertEqual(self.store.snapshot(account_group="bot-pool", now=now)["providers"], [])
 
+    def test_rejects_cross_host_stale_window_lagging_usage_and_clamps_future_clock(self) -> None:
+        now = 1_800_000_000.0
+        # Host A reports fresh window (resets_at = now + 500k, 84% remaining)
+        r1 = self.store.report(
+            [_sample_claude(now - 60, used_pct=16.0, resets_at=now + 500_000)],
+            source_host="host-a",
+            now=now,
+        )
+        self.assertEqual(r1["results"][0]["status"], "accepted")
+
+        # Host B wakes up with an old idle terminal from a previous reset cycle (resets_at = now + 100k, 25% remaining)
+        # even with a newer local wall-clock captured_at -> MUST be rejected!
+        r2 = self.store.report(
+            [_sample_claude(now, used_pct=75.0, resets_at=now + 100_000)],
+            source_host="host-b",
+            now=now + 5,
+        )
+        self.assertEqual(r2["results"][0]["status"], "rejected_stale_window")
+
+        # Host B reports lagging usage (88% remaining vs stored 84%) in the EXACT same active window -> MUST be rejected!
+        r3 = self.store.report(
+            [_sample_claude(now + 10, used_pct=12.0, resets_at=now + 500_000)],
+            source_host="host-b",
+            now=now + 10,
+        )
+        self.assertEqual(r3["results"][0]["status"], "rejected_stale_usage")
+
+        # Host C with a wildly skewed future clock (+10 days) is clamped to now + 60s
+        r4 = self.store.report(
+            [_sample_claude(now + 864_000, used_pct=20.0, resets_at=now + 500_000)],
+            source_host="host-c",
+            now=now + 15,
+        )
+        self.assertEqual(r4["results"][0]["status"], "accepted")
+        self.assertLessEqual(r4["results"][0]["quota_captured_at"], now + 15 + 60.0)
+        self.assertEqual(self.store.snapshot(now=now + 20)["providers"][0]["bar_pct"], 80.0)
+
 
 class AiQuotaHTTPAndCLITests(unittest.TestCase):
     def setUp(self) -> None:
