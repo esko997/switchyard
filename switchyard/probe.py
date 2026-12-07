@@ -13,6 +13,7 @@ from pathlib import Path
 import platform
 import re
 import selectors
+import shutil
 import signal
 import subprocess
 import time
@@ -27,6 +28,22 @@ READ_LIMIT = 131072
 PROPERTIES = ("Id", "LoadState", "ActiveState", "SubState", "UnitFileState", "Result",
               "ExecMainCode", "ExecMainStatus", "TriggeredBy", "Triggers")
 UNIT = re.compile(r"[A-Za-z0-9_:][A-Za-z0-9_.:@-]{0,180}\.(?:service|timer)\Z")
+UTILITY_CANDIDATES = (
+    "podman", "docker", "git", "rsync", "gcc", "g++", "clang", "make", "cmake", "ninja",
+    "cargo", "rustc", "go", "python3", "uv", "node", "npm", "bun", "java", "javac",
+    "gradle", "adb", "rg", "jq", "nix", "emcc", "sdcc", "ccache", "mold", "lld",
+    "rocm-smi", "nvidia-smi", "ffmpeg", "magick",
+)
+
+
+def utilities():
+    """Fast read-only check for common build/compute utilities in standard and user paths."""
+    home = str(Path.home())
+    extra = [os.path.join(home, ".local", "bin"), os.path.join(home, ".cargo", "bin"),
+             os.path.join(home, ".bun", "bin"), "/usr/local/bin", "/usr/bin", "/bin"]
+    current = os.environ.get("PATH", "")
+    search_path = os.pathsep.join(dict.fromkeys([*(p for p in current.split(os.pathsep) if p), *extra]))
+    return [name for name in UTILITY_CANDIDATES if shutil.which(name, path=search_path)]
 
 
 def validate_mounts(mounts):
@@ -678,6 +695,9 @@ def observe(config):
         daemon = snapshot["paseo"]["daemon"]
         if daemon is not None and daemon["server_id"] is not None:
             snapshot["workloads"].append(paseo_workload(config["host_id"], "user:" + str(os.getuid()), daemon, at))
+        snapshot["utilities"] = utilities()
+        snapshot["coverage"].append({"scope": "utilities", "status": "complete",
+                                     "message": "Read-only build utility probe"})
     return snapshot
 
 

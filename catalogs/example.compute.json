@@ -1,0 +1,26 @@
+{
+  "schema_version": 1,
+  "default_queue_timeout_seconds": 900,
+  "max_queue_timeout_seconds": 3600,
+  "default_offer_window_seconds": 120,
+  "max_offer_window_seconds": 300,
+  "max_queue_tickets": 32,
+  "hosts": [
+    {
+      "host_id": "source",
+      "priority": 10,
+      "reserve_ram_mib": 2048,
+      "reserve_disk_mib": 2048,
+      "capabilities": ["podman"],
+      "notes": "Primary example build host"
+    },
+    {
+      "host_id": "destination",
+      "priority": 20,
+      "reserve_ram_mib": 2048,
+      "reserve_disk_mib": 2048,
+      "capabilities": ["podman"],
+      "notes": "Secondary example build host"
+    }
+  ]
+}

@@ -344,6 +344,13 @@
         <p class="section-note">Cooperative device locks expire automatically at their deadline. Strict locks stay reserved until cleared by an operator.</p>
         <div class="lock-head" aria-hidden="true"><span>Device</span><span>Host</span><span>State</span><span>Last lease event</span></div>
         <div id="device-locks" class="lock-list"><p class="empty-state">Loading lock state.</p></div>
+        <div id="compute-pool-section" hidden>
+          <div class="section-heading minor"><h3>Compute pool &amp; queue</h3><span id="compute-pool-count" class="count"></span></div>
+          <p class="section-note">Opt-in build hosts ranked by priority and usable headroom. Queued tickets match any free eligible host and expire automatically.</p>
+          <p id="compute-pool-error" class="error-message" role="alert" hidden></p>
+          <div id="compute-pool-list" class="lan-list"><p class="empty-state">Loading compute pool.</p></div>
+          <div id="compute-queue-list" class="lan-list"></div>
+        </div>
         <div class="section-heading minor"><h3>Agents by host</h3></div>
         <div id="agents-list"><p class="empty-state">Loading agents.</p></div>
         </div>

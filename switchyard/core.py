@@ -411,6 +411,17 @@ class Service:
             return None
         return LanRoutes(self, config)
 
+    def compute(self):
+        """Opt-in compute pool recommendation, atomic host leasing, and bounded FIFO queue."""
+        from .compute import ComputeManager, load_config
+
+        path = self._catalog_path.with_suffix(".compute.json")
+        try:
+            config = load_config(path)
+        except FileNotFoundError:
+            return None
+        return ComputeManager(self, config)
+
     def _deployed_workloads(self) -> list[dict]:
         """Deployed records of the workload store, each with its current deploy journal placement.
 

@@ -252,9 +252,10 @@ class Snapshot(Record):
     workloads: list[Workload] = Field(max_length=512)
     coverage: list[Coverage] = Field(max_length=64)
     warnings: list[Text] = Field(max_length=64)
-    resource_observed_at: dict[Literal["host", "cpu", "memory", "gpus", "storage", "paseo"], Text] = Field(default_factory=dict)
+    resource_observed_at: dict[Literal["host", "cpu", "memory", "gpus", "storage", "paseo", "utilities"], Text] = Field(default_factory=dict)
     artifacts: list[Artifact] = Field(default_factory=list, max_length=512)
     paseo: Paseo | None = None
+    utilities: list[Text] = Field(default_factory=list, max_length=128)
 
     @field_validator("resource_observed_at")
     @classmethod

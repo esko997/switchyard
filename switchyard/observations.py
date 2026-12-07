@@ -48,7 +48,7 @@ def merge_snapshot(previous: dict | None, current: dict) -> dict:
     merged["coverage"] = list(coverage.values())
     resource_times = {}
     previous_scopes = {entry["scope"]: entry for entry in previous.get("coverage", [])}
-    for resource in ("host", "cpu", "memory", "gpus", "storage", "paseo"):
+    for resource in ("host", "cpu", "memory", "gpus", "storage", "paseo", "utilities"):
         owned = resource == "host" or resource in incoming and incoming[resource]["status"] != "unavailable"
         if owned:
             resource_times[resource] = current.get("resource_observed_at", {}).get(resource, at)

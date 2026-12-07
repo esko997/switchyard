@@ -276,6 +276,8 @@ def _validate_snapshot(data, config, *, mode="full"):
         allowed_scopes = {"storage"} if mode == "storage" else {"cpu", "memory", "systemd:system"}
         if mode == "full":
             allowed_scopes |= {"gpus", "storage"}
+            if any(c.get("scope") == "utilities" for c in snapshot["coverage"]):
+                allowed_scopes.add("utilities")
         if paseo_enabled:
             allowed_scopes.add("paseo")
         user_scopes = set()

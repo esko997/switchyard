@@ -1148,6 +1148,133 @@
       error(byId("agents-error"), cause.message);
       byId("agents-status").textContent = agentsData ? "Reload failed. Showing the last agents and lock state received." : "Agents and locks unavailable. Reload to try again.";
     } finally { agentsLoading = false; byId("refresh-agents").disabled = false; }
+    loadComputePool();
+  }
+  let computeData = null;
+  let computeLoading = false;
+  let computeBusyTicket = null;
+  function formatGiB(mib) {
+    return number(mib) ? `${(mib / 1024).toFixed(1)} GiB` : "Unknown";
+  }
+  function renderComputePool() {
+    const section = byId("compute-pool-section");
+    if (!section || !computeData) return;
+    if (computeData.configured !== true) {
+      section.hidden = true;
+      return;
+    }
+    section.hidden = false;
+    const hosts = array(computeData.hosts).filter(record);
+    const queue = array(computeData.queue).filter(record);
+    const freeCount = hosts.filter((h) => h.eligible_now === true).length;
+    byId("compute-pool-count").textContent = `${freeCount} of ${hosts.length} free${queue.length ? `, ${queue.length} queued` : ""}`;
+    rerender(byId("compute-pool-list"), () => {
+      if (!hosts.length) {
+        byId("compute-pool-list").replaceChildren(empty("No hosts configured in the compute pool."));
+        return;
+      }
+      byId("compute-pool-list").replaceChildren(...hosts.map((host) => {
+        const aspect = host.freshness !== "fresh" ? "dark"
+          : host.lock_state === "blocked" || host.lock_state === "suspect" ? "fail"
+            : host.lock_state !== "free" || host.offered_ticket_id ? "transit" : "run";
+        const stateText = host.freshness !== "fresh" ? `Stale (${host.freshness})`
+          : host.offered_ticket_id ? `Offered (${host.offered_ticket_id.slice(0, 8)})`
+            : host.lock_state === "free" ? "Free"
+              : `${sentence(host.lock_state)}${host.lock_owner ? ` · ${host.lock_owner}` : ""}`;
+        const summary = group("span", "record-summary",
+          group("span", "cell-name",
+            group("span", "row-title", lamp(aspect, stateText), " ", text(host.hostname, host.host_id)),
+            node("span", `priority ${host.priority} · ${formatGiB(host.usable_ram_mib)} usable RAM · ${host.logical_cpus ?? "?"} CPUs${number(host.free_vram_mib) ? ` · ${formatGiB(host.free_vram_mib)} free VRAM` : ""}`, "row-sub"),
+          ),
+          node("span", stateText, "record-state"),
+        );
+        const body = node("div", undefined, "record-body");
+        if (host.notes) body.append(node("p", host.notes, "section-note"));
+        body.append(metadata([
+          ["Host ID", node("span", host.host_id, "machine")],
+          ["Architecture", text(host.architecture)],
+          ["RAM", `${formatGiB(host.usable_ram_mib)} usable (${formatGiB(host.ram_available_mib)} available, ${formatGiB(host.reserve_ram_mib)} reserved)`],
+          ["Disk", `${formatGiB(host.usable_disk_mib)} usable`],
+          ["CPU load (1m)", number(host.load_1m) ? host.load_1m.toFixed(2) : "Unknown"],
+          ["Detected utilities", strings(host.utilities).join(", ") || "None probed yet"],
+          ["All capabilities", strings(host.capabilities).join(", ") || "None"],
+          ...(host.lock_scope ? [["Current lease scope", host.lock_scope]] : []),
+        ]));
+        return disclosure(`compute-host:${host.host_id}`, summary, body, "record lan-row");
+      }));
+    });
+    const canCancel = fleet?.read_only_view !== true && !signedOut && (!auth || auth.kind === "operator" || auth.kind === "local");
+    rerender(byId("compute-queue-list"), () => {
+      if (!queue.length) {
+        byId("compute-queue-list").replaceChildren();
+        return;
+      }
+      byId("compute-queue-list").replaceChildren(...queue.map((ticket) => {
+        const req = record(ticket.requirements) ? ticket.requirements : {};
+        const reqParts = [
+          req.min_ram_mib ? `${(req.min_ram_mib / 1024).toFixed(1)} GiB RAM` : null,
+          req.min_cpus ? `${req.min_cpus} CPUs` : null,
+          req.min_vram_mib ? `${(req.min_vram_mib / 1024).toFixed(1)} GiB VRAM` : null,
+          strings(req.tools).length ? `tools: ${strings(req.tools).join(", ")}` : null,
+        ].filter(Boolean).join(" · ") || "any pool host";
+        const label = ticket.status === "offered"
+          ? `Offered ${text(ticket.offered_host)} (${ticket.offer_remaining_seconds ?? "?"}s left)`
+          : `Queued #${ticket.position ?? "?"} (${ticket.wait_remaining_seconds ?? "?"}s left)`;
+        const summary = group("span", "record-summary",
+          group("span", "cell-name",
+            node("span", text(ticket.scope, ticket.ticket_id), "row-title"),
+            node("span", `${reqParts} · ${text(ticket.owner || ticket.origin_host, "caller")}`, "row-sub"),
+          ),
+          node("span", label, "record-state"),
+        );
+        const body = node("div", undefined, "record-body");
+        body.append(metadata([
+          ["Ticket ID", node("span", ticket.ticket_id, "machine")],
+          ["Status", label],
+          ["Requirements", reqParts],
+          ["Expires", timestamp(ticket.expires_at)],
+        ]));
+        if (canCancel) {
+          const cancelBtn = button(
+            computeBusyTicket === ticket.ticket_id ? "Cancelling…" : "Cancel ticket",
+            "quiet control-only",
+            `compute-cancel:${ticket.ticket_id}`,
+            () => cancelComputeTicket(ticket.ticket_id),
+          );
+          cancelBtn.disabled = Boolean(computeBusyTicket);
+          body.append(group("div", "body-actions", cancelBtn));
+        }
+        return disclosure(`compute-ticket:${ticket.ticket_id}`, summary, body, "record lan-row");
+      }));
+    });
+  }
+  async function cancelComputeTicket(ticketId) {
+    if (computeBusyTicket) return;
+    computeBusyTicket = ticketId;
+    error(byId("compute-pool-error"), "");
+    renderComputePool();
+    try {
+      await api(`/api/compute/queue/${encodeURIComponent(ticketId)}/cancel`, {});
+      await loadComputePool();
+    } catch (cause) {
+      error(byId("compute-pool-error"), cause.message);
+    } finally {
+      computeBusyTicket = null;
+      renderComputePool();
+    }
+  }
+  async function loadComputePool() {
+    if (computeLoading || pageClosed || signedOut) return;
+    computeLoading = true;
+    error(byId("compute-pool-error"), "");
+    try {
+      computeData = await api("/api/compute");
+      renderComputePool();
+    } catch (cause) {
+      error(byId("compute-pool-error"), cause.message);
+    } finally {
+      computeLoading = false;
+    }
   }
   function quotaMeter(pct, { stale = false, resetReady = false } = {}) {
     const cls = ["meter", "quota-meter"];

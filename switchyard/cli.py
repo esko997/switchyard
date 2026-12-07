@@ -7,7 +7,7 @@ import subprocess
 from pathlib import Path
 import sys
 
-from . import ai_quota, ansible_ops, artifacts, auth, deploy, tokens
+from . import ai_quota, ansible_ops, artifacts, auth, compute, deploy, tokens
 from .core import Service
 from .leases import LeaseBusy
 
@@ -140,6 +140,7 @@ def main():
     tokens.register_cli(commands)
     artifacts.register_cli(commands)
     ai_quota.register_cli(commands)
+    compute.register_cli(commands)
     lease = commands.add_parser("lease", help="Attributed canonical device leases for agent commands")
     leases = lease.add_subparsers(dest="lease_command", required=True)
     for action in ("run", "hold", "attach"):
@@ -196,13 +197,15 @@ def main():
     holder = leases.add_parser("_holder", help=argparse.SUPPRESS)
     holder.add_argument("lease_id")
     # argparse.REMAINDER would swallow --scope after the device positional.
-    # Split only lease run's explicit delimiter; argv is passed to Popen verbatim.
+    # Split only lease run / compute run's explicit delimiter; argv is passed to Popen verbatim.
     arguments = sys.argv[1:]
     command_argv = []
-    if "lease" in arguments and arguments[arguments.index("lease") + 1:][:1] == ["run"] and "--" in arguments:
-        delimiter = arguments.index("--")
-        command_argv = arguments[delimiter + 1:]
-        arguments = arguments[:delimiter]
+    for top in ("lease", "compute"):
+        if top in arguments and arguments[arguments.index(top) + 1:][:1] == ["run"] and "--" in arguments:
+            delimiter = arguments.index("--")
+            command_argv = arguments[delimiter + 1:]
+            arguments = arguments[:delimiter]
+            break
     args = parser.parse_args(arguments)
     if args.command == "lease":
         args.catalog = args.catalog or os.environ.get("SWITCHYARD_CATALOG")
@@ -235,6 +238,11 @@ def main():
         if args.command == "ai-quota":
             from .core import state_root
             print(json.dumps(ai_quota.run_cli(args, state_dir=state_root(args.state_dir)), indent=2))
+            return
+        if args.command == "compute":
+            service = Service(args.catalog, state_dir=args.state_dir, collectors_path=args.collectors,
+                              operations_path=args.operations)
+            print(json.dumps(compute.run_cli(args, service, command_argv), indent=2))
             return
         if args.command == "container-service":
             from .service_stack import serve_stack

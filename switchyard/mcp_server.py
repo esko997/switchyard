@@ -27,6 +27,7 @@ REMOTE_TOOLS = frozenset({
     "operation_receipt", "fleet_keys", "definition_inventory", "store_status", "lease_hold", "lease_release", "lease_renew",
     "artifact_publish", "artifact_list", "artifact_get", "artifact_delete",
     "ai_quota_get", "ai_quota_report",
+    "compute_hosts", "compute_claim", "compute_queue", "compute_cancel",
 })
 
 
@@ -602,6 +603,97 @@ def create_mcp(
         import socket
         host = origin_host or source_host or socket.gethostname().split(".")[0]
         return service.ai_quota().report(providers, source_host=host, account_group=account_group)
+
+    # ---- Opt-in compute pool recommendation, atomic host leasing & bounded FIFO queue ----------
+
+    def _compute():
+        manager = service.compute()
+        if manager is None:
+            raise ValueError("No compute pool is configured (create a sibling <catalog>.compute.json file)")
+        return manager
+
+    @mcp.tool(annotations=annotations())
+    def compute_hosts(
+        min_ram_gib: Annotated[float, Field(ge=0, le=4096)] = 0,
+        min_cpus: Annotated[int, Field(strict=True, ge=0, le=1024)] = 0,
+        min_disk_gib: Annotated[float, Field(ge=0, le=65536)] = 0,
+        min_vram_gib: Annotated[float, Field(ge=0, le=1024)] = 0,
+        arch: ID | None = None,
+        tools: list[ID] | None = None,
+    ) -> dict[str, Any]:
+        """List opt-in compute pool hosts with live RAM/CPU/disk/VRAM headroom, auto-detected build utilities,
+        declared capabilities, lease status, and active queue tickets. Never contacts hosts."""
+        from .compute import parse_size_mib
+        return _compute().hosts(
+            min_ram_mib=parse_size_mib(min_ram_gib, "min_ram_gib"),
+            min_cpus=min_cpus,
+            min_disk_mib=parse_size_mib(min_disk_gib, "min_disk_gib"),
+            min_vram_mib=parse_size_mib(min_vram_gib, "min_vram_gib"),
+            arch=arch,
+            tools=tools,
+        )
+
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False))
+    def compute_claim(
+        scope: Annotated[str, Field(strict=True, min_length=1, max_length=512)] | None = None,
+        min_ram_gib: Annotated[float, Field(ge=0, le=4096)] = 0,
+        min_cpus: Annotated[int, Field(strict=True, ge=0, le=1024)] = 0,
+        min_disk_gib: Annotated[float, Field(ge=0, le=65536)] = 0,
+        min_vram_gib: Annotated[float, Field(ge=0, le=1024)] = 0,
+        arch: ID | None = None,
+        tools: list[ID] | None = None,
+        preferred_hosts: list[ID] | None = None,
+        exclude_hosts: list[ID] | None = None,
+        ttl_minutes: Annotated[int, Field(strict=True, ge=1, le=120)] = 60,
+        queue: Annotated[bool, Field(strict=True)] = True,
+        queue_timeout_minutes: Annotated[int, Field(strict=True, ge=1, le=60)] | None = None,
+        offer_window_seconds: Annotated[int, Field(strict=True, ge=30, le=300)] | None = None,
+        ticket_id: ID | None = None,
+        owner: Annotated[str, Field(strict=True, min_length=1, max_length=512)] | None = None,
+    ) -> dict[str, Any]:
+        """Recommend an eligible compute-pool host matching resource/tool requirements and atomically lock it with
+        a cooperative Switchyard lease (60-120 min, renewable via lease_renew; release via lease_release when done).
+        If no host is free and queue=true, creates a bounded FIFO queue ticket across any matching pool host; pass
+        ticket_id later to check or convert an offered host into a lease before its short offer window expires."""
+        from .compute import parse_size_mib
+        try:
+            return _compute().claim(
+                scope=scope,
+                min_ram_mib=parse_size_mib(min_ram_gib, "min_ram_gib"),
+                min_cpus=min_cpus,
+                min_disk_mib=parse_size_mib(min_disk_gib, "min_disk_gib"),
+                min_vram_mib=parse_size_mib(min_vram_gib, "min_vram_gib"),
+                arch=arch,
+                tools=tools,
+                preferred_hosts=preferred_hosts,
+                exclude_hosts=exclude_hosts,
+                ttl_minutes=ttl_minutes,
+                queue=queue,
+                queue_timeout_seconds=queue_timeout_minutes * 60 if queue_timeout_minutes is not None else None,
+                offer_window_seconds=offer_window_seconds,
+                ticket_id=ticket_id,
+                owner=owner,
+                detached=True,
+                worktree=f"{origin_host}:mcp" if remote else "switchyard:mcp",
+                origin_host=origin_host,
+                origin_user=origin_user,
+                agent_id=agent_id,
+            )
+        except KeyError as error:
+            raise ValueError(str(error)) from None
+
+    @mcp.tool(annotations=annotations())
+    def compute_queue() -> dict[str, Any]:
+        """Inspect active queued and offered compute host tickets (FIFO order, wait/offer deadlines)."""
+        return _compute().queue()
+
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False))
+    def compute_cancel(ticket_id: ID) -> dict[str, Any]:
+        """Cancel a queued or offered compute ticket so any offered host immediately passes to the next waiter."""
+        try:
+            return _compute().cancel(ticket_id)
+        except KeyError as error:
+            raise ValueError(str(error)) from None
 
     return mcp
 

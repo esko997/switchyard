@@ -180,6 +180,11 @@ ROUTES = (
     Route("POST", "/api/ai-quota", "quota", "_r_ai_quota_report", body_limit=MAX_HTTP_QUOTA_BODY_BYTES),
     Route("POST", "/api/ai-quota/{id}/clear", "desk", "_r_ai_quota_clear",
           body_limit=MAX_SMALL_BODY_BYTES, empty_body=True),
+    # Opt-in compute pool headroom, utilities, and FIFO queue.
+    Route("GET", "/api/compute", "read", "_r_compute"),
+    Route("POST", "/api/compute/claim", "desk", "_r_compute_claim"),
+    Route("POST", "/api/compute/queue/{id}/cancel", "desk", "_r_compute_cancel",
+          body_limit=MAX_SMALL_BODY_BYTES, empty_body=True),
 )
 _COMPILED = [(route, route.pattern()) for route in ROUTES]
 
@@ -870,6 +875,82 @@ class _Handler(BaseHTTPRequestHandler):
             raise AuthError(400, str(error)) from None
         except OSError:
             raise AuthError(503, "AI quota store is unavailable") from None
+        self._json(200, result)
+
+    # ---- opt-in compute pool and FIFO queue ----------------------------------------------------
+
+    def _r_compute(self, groups: tuple, data: None) -> None:
+        try:
+            manager = self.server.service.compute()
+            if manager is None:
+                self._json(200, {"configured": False, "hosts": [], "queue": [], "policy": None})
+                return
+            result = manager.hosts()
+        except ValueError as error:
+            raise AuthError(409, str(error)) from None
+        except OSError:
+            raise AuthError(503, "Compute pool is unavailable") from None
+        self._json(200, result)
+
+    def _r_compute_claim(self, groups: tuple, data: dict[str, Any]) -> None:
+        from .compute import parse_size_mib
+        allowed = {
+            "scope", "min_ram_gib", "min_cpus", "min_disk_gib", "min_vram_gib", "arch", "tools",
+            "preferred_hosts", "exclude_hosts", "ttl_minutes", "queue", "queue_timeout_minutes",
+            "offer_window_seconds", "ticket_id", "owner",
+        }
+        if not set(data) <= allowed:
+            raise AuthError(400, "Unsupported compute claim fields")
+        manager = self.server.service.compute()
+        if manager is None:
+            raise AuthError(404, "No compute pool is configured")
+        q_mins = data.get("queue_timeout_minutes")
+        if q_mins is not None and (type(q_mins) is not int or not 1 <= q_mins <= 120):
+            raise AuthError(400, "queue_timeout_minutes must be an integer 1-120")
+        try:
+            result = manager.claim(
+                scope=data.get("scope"),
+                min_ram_mib=parse_size_mib(data.get("min_ram_gib", 0), "min_ram_gib"),
+                min_cpus=data.get("min_cpus", 0),
+                min_disk_mib=parse_size_mib(data.get("min_disk_gib", 0), "min_disk_gib"),
+                min_vram_mib=parse_size_mib(data.get("min_vram_gib", 0), "min_vram_gib"),
+                arch=data.get("arch"),
+                tools=data.get("tools"),
+                preferred_hosts=data.get("preferred_hosts"),
+                exclude_hosts=data.get("exclude_hosts"),
+                ttl_minutes=data.get("ttl_minutes", 60),
+                queue=data.get("queue", True),
+                queue_timeout_seconds=q_mins * 60 if q_mins is not None else None,
+                offer_window_seconds=data.get("offer_window_seconds"),
+                ticket_id=data.get("ticket_id"),
+                owner=data.get("owner") or (f"operator:{self.identity.username} (web)" if self.identity.kind == "operator" else None),
+                detached=True,
+                worktree="switchyard web",
+            )
+        except KeyError:
+            self.send_error(404)
+            return
+        except ValueError as error:
+            raise AuthError(400, str(error)) from None
+        except OSError:
+            raise AuthError(503, "Compute pool is unavailable") from None
+        self._json(200, result)
+
+    def _r_compute_cancel(self, groups: tuple, data: dict[str, Any]) -> None:
+        if data:
+            raise AuthError(400, "cancel takes no arguments")
+        manager = self.server.service.compute()
+        if manager is None:
+            raise AuthError(404, "No compute pool is configured")
+        try:
+            result = manager.cancel(groups[0])
+        except KeyError:
+            self.send_error(404)
+            return
+        except ValueError as error:
+            raise AuthError(400, str(error)) from None
+        except OSError:
+            raise AuthError(503, "Compute pool is unavailable") from None
         self._json(200, result)
 
     def _r_lan_url_plan(self, groups: tuple, data: dict[str, Any]) -> None:

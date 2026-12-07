@@ -47,7 +47,8 @@ import tempfile
 import time
 import urllib.parse
 
-LEASE_ENV = ("SWITCHYARD_LEASE_ID", "SWITCHYARD_DEVICE", "ANDROID_SERIAL", "SWITCHYARD_SSH_TARGET", "SWITCHYARD_SSH_PORT")
+LEASE_ENV = ("SWITCHYARD_LEASE_ID", "SWITCHYARD_DEVICE", "SWITCHYARD_COMPUTE_HOST",
+             "ANDROID_SERIAL", "SWITCHYARD_SSH_TARGET", "SWITCHYARD_SSH_PORT")
 STALE_ENV = LEASE_ENV + ("DEVICE_LOCK_FD",)
 EXIT_BUSY, EXIT_LOST, EXIT_USAGE, EXIT_UNREACHABLE = 75, 76, 2, 255
 CLAIM_GRACE = 20      # seconds beyond --wait for the control host to answer a lease request
@@ -70,6 +71,8 @@ USAGE = """usage: switchyard <command> ...   (remote client; the control host do
   hosts | fleet | definitions | operations [--id ID]                read-only state
   artifact publish <file|-> --title T [--project P] [--slug S] ...  publish HTML/artifact to Desk
   artifact list [--project P] [--tag T] | show <id> | delete <id>   manage stored artifacts
+  compute hosts | claim | run [--ram 8G] [--wait 300] -- CMD...     recommend, lease or queue compute host
+  compute queue | cancel <ticket-id>                                inspect or cancel compute queue tickets
   ai-quota show [--group G] | report <file|-> [--group G]           fleet-wide passive AI quotas
   mcp                                 stdio MCP server (switchyard-mcp on the control host)
 
@@ -295,33 +298,7 @@ def stop_command(child):
     return child.wait()
 
 
-def lease_run(config, arguments):
-    if "--" not in arguments:
-        return fail("lease run needs a command after --")
-    delimiter = arguments.index("--")
-    command = arguments[delimiter + 1:]
-    options = parser("lease run")
-    options.add_argument("device")
-    options.add_argument("--scope", required=True)
-    options.add_argument("--wait", type=float, default=0)
-    options.add_argument("--owner")
-    options.add_argument("--strict", action="store_true",
-                         help="Fail closed: quarantine as suspect on signal, exit 255, or disconnect until operator attests")
-    options.add_argument("--pass-lock-fd", action="store_true", help=argparse.SUPPRESS)
-    args = options.parse_args(arguments[:delimiter])
-    if args.pass_lock_fd:
-        return fail("--pass-lock-fd is unavailable: leases are durable records, not file descriptors")
-    if not command:
-        return fail("lease run needs a command after --")
-    if not 0 <= args.wait <= 600:
-        return fail("--wait must be between 0 and 600 seconds")
-    remote = [config["switchyard"], "lease", "attach", args.device, "--scope", args.scope,
-              "--wait", format(args.wait, "g"), "--heartbeat", format(HEARTBEAT_WINDOW, "g"), "--completion-proof",
-              "--worktree", worktree(config), *origin_args(config)]
-    if args.strict:
-        remote.append("--strict")
-    if args.owner:
-        remote += ["--owner", args.owner]
+def _run_attached(config, remote, command, *, wait, strict, fallback_device="compute"):
     with Signals() as signals:
         try:
             # Own session: a terminal Ctrl-C reaches the command (forwarded), never the lease connection.
@@ -330,7 +307,7 @@ def lease_run(config, arguments):
         except FileNotFoundError:
             return fail("ssh is not installed", EXIT_UNREACHABLE)
         channel = Channel(ssh)
-        deadline = time.monotonic() + args.wait + CLAIM_GRACE
+        deadline = time.monotonic() + wait + CLAIM_GRACE
         claim = None
         while claim is None and not signals.received and not channel.eof and time.monotonic() < deadline:
             channel.pump(min(0.2, deadline - time.monotonic()))
@@ -342,7 +319,7 @@ def lease_run(config, arguments):
                 return 128 + signals.received[0]
             if not channel.eof:
                 close_connection(ssh, 5, done=True)
-                return fail(f"no answer from the control host within {args.wait + CLAIM_GRACE:g}s; nothing ran", EXIT_BUSY)
+                return fail(f"no answer from the control host within {wait + CLAIM_GRACE:g}s; nothing ran", EXIT_BUSY)
             code = close_connection(ssh, 5)
             if code == EXIT_BUSY:
                 return EXIT_BUSY  # The holder message already went to stderr.
@@ -354,7 +331,7 @@ def lease_run(config, arguments):
                 not isinstance(lease_id, str) or not LEASE_ID.fullmatch(lease_id):
             close_connection(ssh, 5, done=True)
             return fail(f"unexpected reply from the control host: {claim}")
-        device = claim.get("device") or args.device
+        device = claim.get("device") or fallback_device
         environment = dict(os.environ)
         for key in STALE_ENV:
             environment.pop(key, None)
@@ -395,7 +372,7 @@ def lease_run(config, arguments):
                 break
         if lost:
             note = (f"leaving lease {lease_id} reserved until completion is confirmed."
-                    if args.strict else f"lease {lease_id} will auto-expire after a short grace period.")
+                    if strict else f"lease {lease_id} will auto-expire after a short grace period.")
             print(f"switchyard: LEASE LOST on {device} ({lost}); terminating the local command and {note}",
                   file=sys.stderr)
             stop_command(child)
@@ -403,7 +380,7 @@ def lease_run(config, arguments):
             return EXIT_LOST
         code = child.wait()
         exit_code = code if code >= 0 else 128 - code
-        if args.strict:
+        if strict:
             if signals.received or code < 0 or code == EXIT_UNREACHABLE or group_alive(child.pid):
                 # Strict mode: neither an SSH failure nor local process cleanup proves a remote command stopped.
                 stop_command(child)
@@ -444,6 +421,36 @@ def lease_run(config, arguments):
             print(f"switchyard: lease on {device} ended early ({released.get('reason')}) before the command finished",
                   file=sys.stderr)
         return exit_code
+
+
+def lease_run(config, arguments):
+    if "--" not in arguments:
+        return fail("lease run needs a command after --")
+    delimiter = arguments.index("--")
+    command = arguments[delimiter + 1:]
+    options = parser("lease run")
+    options.add_argument("device")
+    options.add_argument("--scope", required=True)
+    options.add_argument("--wait", type=float, default=0)
+    options.add_argument("--owner")
+    options.add_argument("--strict", action="store_true",
+                         help="Fail closed: quarantine as suspect on signal, exit 255, or disconnect until operator attests")
+    options.add_argument("--pass-lock-fd", action="store_true", help=argparse.SUPPRESS)
+    args = options.parse_args(arguments[:delimiter])
+    if args.pass_lock_fd:
+        return fail("--pass-lock-fd is unavailable: leases are durable records, not file descriptors")
+    if not command:
+        return fail("lease run needs a command after --")
+    if not 0 <= args.wait <= 600:
+        return fail("--wait must be between 0 and 600 seconds")
+    remote = [config["switchyard"], "lease", "attach", args.device, "--scope", args.scope,
+              "--wait", format(args.wait, "g"), "--heartbeat", format(HEARTBEAT_WINDOW, "g"), "--completion-proof",
+              "--worktree", worktree(config), *origin_args(config)]
+    if args.strict:
+        remote.append("--strict")
+    if args.owner:
+        remote += ["--owner", args.owner]
+    return _run_attached(config, remote, command, wait=args.wait, strict=args.strict, fallback_device=args.device)
 
 
 def lease(config, arguments):
@@ -1245,6 +1252,117 @@ def ai_quota_cmd(config, arguments):
     return fail("usage: switchyard ai-quota show [--group G] | report <file|-> [--group G]")
 
 
+def compute_cmd(config, arguments):
+    action, rest = (arguments[0], arguments[1:]) if arguments else ("", [])
+    if action == "run":
+        if "--" not in rest:
+            return fail("compute run needs a command after --")
+        delimiter = rest.index("--")
+        command = rest[delimiter + 1:]
+        if not command:
+            return fail("compute run needs a command after --")
+        options = parser("compute run")
+        options.add_argument("--scope", required=True)
+        options.add_argument("--ram", default="0")
+        options.add_argument("--cpus", type=int, default=0)
+        options.add_argument("--disk", default="0")
+        options.add_argument("--vram", default="0")
+        options.add_argument("--arch")
+        options.add_argument("--tool", action="append", default=[], dest="tools")
+        options.add_argument("--prefer", action="append", default=[], dest="preferred_hosts")
+        options.add_argument("--exclude", action="append", default=[], dest="exclude_hosts")
+        options.add_argument("--wait", type=float, default=300)
+        options.add_argument("--owner")
+        options.add_argument("--strict", action="store_true")
+        args = options.parse_args(rest[:delimiter])
+        if not 0 <= args.wait <= 1800:
+            return fail("--wait must be between 0 and 1800 seconds")
+        remote = [config["switchyard"], "compute", "attach", "--scope", args.scope,
+                  "--ram", args.ram, "--cpus", str(args.cpus), "--disk", args.disk, "--vram", args.vram,
+                  "--wait", format(args.wait, "g"), "--heartbeat", format(HEARTBEAT_WINDOW, "g"),
+                  "--completion-proof", "--worktree", worktree(config), *origin_args(config)]
+        if args.arch:
+            remote += ["--arch", args.arch]
+        for t in args.tools:
+            remote += ["--tool", t]
+        for h in args.preferred_hosts:
+            remote += ["--prefer", h]
+        for h in args.exclude_hosts:
+            remote += ["--exclude", h]
+        if args.owner:
+            remote += ["--owner", args.owner]
+        if args.strict:
+            remote.append("--strict")
+        return _run_attached(config, remote, command, wait=args.wait, strict=args.strict, fallback_device="compute")
+    if action == "hosts":
+        options = parser("compute hosts")
+        options.add_argument("--ram", default="0")
+        options.add_argument("--cpus", type=int, default=0)
+        options.add_argument("--disk", default="0")
+        options.add_argument("--vram", default="0")
+        options.add_argument("--arch")
+        options.add_argument("--tool", action="append", default=[], dest="tools")
+        args = options.parse_args(rest)
+        remote = [config["switchyard"], "compute", "hosts", "--ram", args.ram, "--cpus", str(args.cpus),
+                  "--disk", args.disk, "--vram", args.vram]
+        if args.arch:
+            remote += ["--arch", args.arch]
+        for t in args.tools:
+            remote += ["--tool", t]
+        return passthrough(config, remote)
+    if action == "claim":
+        options = parser("compute claim")
+        options.add_argument("--scope")
+        options.add_argument("--ram", default="0")
+        options.add_argument("--cpus", type=int, default=0)
+        options.add_argument("--disk", default="0")
+        options.add_argument("--vram", default="0")
+        options.add_argument("--arch")
+        options.add_argument("--tool", action="append", default=[], dest="tools")
+        options.add_argument("--prefer", action="append", default=[], dest="preferred_hosts")
+        options.add_argument("--exclude", action="append", default=[], dest="exclude_hosts")
+        options.add_argument("--ttl", default="60m")
+        options.add_argument("--no-queue", action="store_true")
+        options.add_argument("--queue-timeout")
+        options.add_argument("--offer-window", type=int)
+        options.add_argument("--ticket", dest="ticket_id")
+        options.add_argument("--owner")
+        args = options.parse_args(rest)
+        remote = [config["switchyard"], "compute", "claim", "--ram", args.ram, "--cpus", str(args.cpus),
+                  "--disk", args.disk, "--vram", args.vram, "--ttl", args.ttl,
+                  "--detached", "--worktree", worktree(config), *origin_args(config)]
+        if args.scope:
+            remote += ["--scope", args.scope]
+        if args.arch:
+            remote += ["--arch", args.arch]
+        for t in args.tools:
+            remote += ["--tool", t]
+        for h in args.preferred_hosts:
+            remote += ["--prefer", h]
+        for h in args.exclude_hosts:
+            remote += ["--exclude", h]
+        if args.no_queue:
+            remote.append("--no-queue")
+        if args.queue_timeout:
+            remote += ["--queue-timeout", args.queue_timeout]
+        if args.offer_window is not None:
+            remote += ["--offer-window", str(args.offer_window)]
+        if args.ticket_id:
+            remote += ["--ticket", args.ticket_id]
+        if args.owner:
+            remote += ["--owner", args.owner]
+        return passthrough(config, remote)
+    if action == "queue":
+        parser("compute queue").parse_args(rest)
+        return passthrough(config, [config["switchyard"], "compute", "queue"])
+    if action == "cancel":
+        options = parser("compute cancel")
+        options.add_argument("ticket_id")
+        args = options.parse_args(rest)
+        return passthrough(config, [config["switchyard"], "compute", "cancel", args.ticket_id])
+    return fail("usage: switchyard compute hosts | claim ... | run --scope S [...] -- CMD... | queue | cancel <ticket-id>")
+
+
 HTTP_COMMANDS = {"enroll": enroll, "whoami": whoami, "unenroll": unenroll, "api": api, "http-lease": http_lease}
 
 
@@ -1260,9 +1378,9 @@ def main(argv=None):
             return HTTP_COMMANDS[command](rest)
         except HTTPFailure as error:
             return fail(error.message, error.code)
-    if command not in {"lease", "hosts", "fleet", "definitions", "operations", "artifact", "ai-quota", "mcp"}:
+    if command not in {"lease", "hosts", "fleet", "definitions", "operations", "artifact", "ai-quota", "compute", "mcp"}:
         return fail(f"`{command}` is not available from a remote host. This client offers leases (lease run|hold|"
-                    "release|renew|status|list), read-only hosts|fleet|definitions|operations, artifact, ai-quota and mcp over SSH, and "
+                    "release|renew|status|list), compute (hosts|claim|run|queue|cancel), read-only hosts|fleet|definitions|operations, artifact, ai-quota and mcp over SSH, and "
                     "enroll|whoami|api|http-lease|unenroll over HTTPS; run operations, shell and edits on the "
                     "control host.")
     config = load_config()
@@ -1272,6 +1390,8 @@ def main(argv=None):
         return artifact(config, rest)
     if command == "ai-quota":
         return ai_quota_cmd(config, rest)
+    if command == "compute":
+        return compute_cmd(config, rest)
     if command == "mcp":
         if rest:
             return fail("mcp takes no arguments")
