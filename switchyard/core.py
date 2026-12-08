@@ -422,6 +422,17 @@ class Service:
             return None
         return ComputeManager(self, config)
 
+    def android(self):
+        """Opt-in unified Android USB & Wireless ADB hub manager."""
+        from .android_fleet import AndroidFleetManager, load_config
+
+        path = self._catalog_path.with_suffix(".android.json")
+        try:
+            config = load_config(path)
+        except FileNotFoundError:
+            return None
+        return AndroidFleetManager(self, config)
+
     def _deployed_workloads(self) -> list[dict]:
         """Deployed records of the workload store, each with its current deploy journal placement.
 
@@ -785,8 +796,13 @@ class Service:
     def collect_host(self, host_id: str) -> dict[str, Any]:
         if not isinstance(host_id, str) or host_id not in self._collectors:
             raise ValueError("Host is not configured for collection")
-        observation = self._cache.refresh(host_id, self._collectors[host_id],
-                                          lambda config: collect_host(config, state_dir=self._state_dir))
+        def _collect(config):
+            if config.get("transport") == "adb":
+                android_mgr = self.android()
+                if android_mgr is not None:
+                    return android_mgr.collect_via_bridge(config)
+            return collect_host(config, state_dir=self._state_dir)
+        observation = self._cache.refresh(host_id, self._collectors[host_id], _collect)
         result = self.fleet()
         for host in result["hosts"]:
             if host["id"] == host_id:

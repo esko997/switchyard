@@ -1,0 +1,25 @@
+{
+  "schema_version": 1,
+  "bridges": [
+    {
+      "host_id": "workstation-1",
+      "adb_path": "~/Android/Sdk/platform-tools/adb",
+      "default": true,
+      "notes": "Workstation hosting the Android USB hub and mDNS wireless ADB"
+    }
+  ],
+  "devices": [
+    {
+      "device_id": "handheld-a",
+      "serial": "EXAMPLE0001",
+      "bridge_host": "workstation-1",
+      "allow_wireless": true,
+      "tags": ["handheld", "daily", "arm64"],
+      "sync_roots": [
+        "/sdcard/RetroArch/config",
+        "/storage/emulated/0/Android/media/com.retroarch/RetroArch/config"
+      ],
+      "notes": "Example Android handheld (USB + Wireless ADB)"
+    }
+  ]
+}

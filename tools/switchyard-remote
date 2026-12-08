@@ -1363,6 +1363,253 @@ def compute_cmd(config, arguments):
     return fail("usage: switchyard compute hosts | claim ... | run --scope S [...] -- CMD... | queue | cancel <ticket-id>")
 
 
+def _android_lease_flags(args):
+    flags = []
+    if getattr(args, "lease_id", None):
+        flags += ["--lease-id", args.lease_id]
+    if getattr(args, "wait", 0):
+        flags += ["--wait", str(args.wait)]
+    if getattr(args, "owner", None):
+        flags += ["--owner", args.owner]
+    if getattr(args, "scope", None):
+        flags += ["--scope", args.scope]
+    return flags
+
+
+def android_cmd(config, argv):
+    if not argv or argv[0] in {"-h", "--help"}:
+        return fail("usage: switchyard android devices [--probe] | pair ADDR CODE | install DEV APK | "
+                    "push DEV LOCAL REMOTE | pull DEV REMOTE LOCAL | sync DEV LOCAL REMOTE | "
+                    "shell DEV -- CMD... | screenshot DEV [--out FILE] [--publish-artifact]")
+    action, rest = argv[0], argv[1:]
+    if action == "devices":
+        options = parser("android devices")
+        options.add_argument("--probe", action="store_true")
+        args = options.parse_args(rest)
+        remote = [config["switchyard"], "android", "devices"]
+        if args.probe:
+            remote.append("--probe")
+        return passthrough(config, remote)
+    if action == "pair":
+        options = parser("android pair")
+        options.add_argument("address")
+        options.add_argument("code")
+        options.add_argument("--bridge")
+        args = options.parse_args(rest)
+        remote = [config["switchyard"], "android", "pair", args.address, args.code]
+        if args.bridge:
+            remote += ["--bridge", args.bridge]
+        return passthrough(config, remote)
+
+    def _add_lease(p):
+        p.add_argument("--lease-id")
+        p.add_argument("--wait", type=int, default=0)
+        p.add_argument("--owner")
+        p.add_argument("--scope")
+
+    if action == "install":
+        options = parser("android install")
+        options.add_argument("device")
+        options.add_argument("apk")
+        options.add_argument("--no-replace", action="store_true")
+        options.add_argument("--grant", action="store_true")
+        options.add_argument("--downgrade", action="store_true")
+        _add_lease(options)
+        args = options.parse_args(rest)
+        raw = sys.stdin.buffer.read() if args.apk == "-" else Path(args.apk).read_bytes()
+        if not raw:
+            return fail("APK file is empty")
+        remote = [config["switchyard"], "android", "install", args.device, "-", *_android_lease_flags(args)]
+        if args.no_replace:
+            remote.append("--no-replace")
+        if args.grant:
+            remote.append("--grant")
+        if args.downgrade:
+            remote.append("--downgrade")
+        return subprocess.run(ssh_argv(config, remote), input=raw).returncode
+
+    if action == "push":
+        options = parser("android push")
+        options.add_argument("device")
+        options.add_argument("source")
+        options.add_argument("remote_path")
+        options.add_argument("--backup", action="store_true")
+        _add_lease(options)
+        args = options.parse_args(rest)
+        raw = sys.stdin.buffer.read() if args.source == "-" else Path(args.source).read_bytes()
+        remote = [config["switchyard"], "android", "push", args.device, "-", args.remote_path, *_android_lease_flags(args)]
+        if args.backup:
+            remote.append("--backup")
+        return subprocess.run(ssh_argv(config, remote), input=raw).returncode
+
+    if action == "pull":
+        options = parser("android pull")
+        options.add_argument("device")
+        options.add_argument("remote_path")
+        options.add_argument("destination")
+        _add_lease(options)
+        args = options.parse_args(rest)
+        remote = [config["switchyard"], "android", "pull", args.device, args.remote_path, "-", *_android_lease_flags(args)]
+        proc = subprocess.run(ssh_argv(config, remote), stdout=subprocess.PIPE)
+        if proc.returncode != 0:
+            return proc.returncode
+        if args.destination == "-":
+            sys.stdout.buffer.write(proc.stdout)
+            sys.stdout.buffer.flush()
+        else:
+            dest = Path(args.destination)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(proc.stdout)
+            print(json.dumps({"ok": True, "device_id": args.device, "remote_path": args.remote_path,
+                              "saved_to": str(dest), "size_bytes": len(proc.stdout)}, indent=2))
+        return 0
+
+    if action == "sync":
+        import hashlib
+        options = parser("android sync")
+        options.add_argument("device")
+        options.add_argument("source")
+        options.add_argument("remote_root")
+        options.add_argument("--dry-run", action="store_true")
+        options.add_argument("--backup", action="store_true")
+        options.add_argument("--delete", action="store_true")
+        _add_lease(options)
+        args = options.parse_args(rest)
+        src = Path(args.source)
+        if not src.exists():
+            return fail(f"Local path does not exist: {src}")
+        remote_clean = args.remote_root.rstrip("/") or "/"
+        local_files = {}
+        if src.is_file():
+            raw = src.read_bytes()
+            local_files[remote_clean] = (src, hashlib.sha256(raw).hexdigest(), len(raw))
+        elif src.is_dir():
+            for child in sorted(src.rglob("*")):
+                if child.is_file():
+                    rel = child.relative_to(src).as_posix()
+                    raw = child.read_bytes()
+                    local_files[f"{remote_clean}/{rel}"] = (child, hashlib.sha256(raw).hexdigest(), len(raw))
+        else:
+            return fail(f"Local path must be file or directory: {src}")
+
+        borrowed = args.lease_id or os.environ.get("SWITCHYARD_LEASE_ID")
+        held_id = None
+        if not borrowed:
+            hold_argv = [config["switchyard"], "lease", "hold", args.device, "--detached", "--ttl", "15m",
+                         "--scope", args.scope or f"android sync {src.name} -> {remote_clean}", *origin_args(config)]
+            if args.wait:
+                hold_argv += ["--wait", str(args.wait)]
+            proc = subprocess.run(ssh_argv(config, hold_argv), stdout=subprocess.PIPE)
+            if proc.returncode != 0:
+                return proc.returncode
+            held_json = json.loads(proc.stdout.decode("utf-8"))
+            held_id = held_json.get("lease_id") or held_json.get("id")
+        active_lease = borrowed or held_id
+        try:
+            stat_proc = subprocess.run(
+                ssh_argv(config, [config["switchyard"], "android", "stat", args.device, remote_clean, "--lease-id", active_lease]),
+                stdout=subprocess.PIPE,
+            )
+            if stat_proc.returncode != 0:
+                return stat_proc.returncode
+            stat_res = json.loads(stat_proc.stdout.decode("utf-8"))
+            remote_files = stat_res.get("files") or {}
+            to_create, to_update, unchanged = [], [], []
+            for rpath, (_, lhash, _) in local_files.items():
+                rinfo = remote_files.get(rpath)
+                if rinfo is None:
+                    to_create.append(rpath)
+                elif rinfo.get("sha256") == lhash:
+                    unchanged.append(rpath)
+                else:
+                    to_update.append(rpath)
+            to_delete = sorted(set(remote_files) - set(local_files)) if (args.delete and src.is_dir()) else []
+            backups, transferred = [], 0
+            if not args.dry_run:
+                for rpath in to_create + to_update:
+                    lpath, _, lsize = local_files[rpath]
+                    push_argv = [config["switchyard"], "android", "push", args.device, "-", rpath, "--lease-id", active_lease]
+                    if args.backup and rpath in to_update:
+                        push_argv.append("--backup")
+                    p = subprocess.run(ssh_argv(config, push_argv), input=lpath.read_bytes(), stdout=subprocess.PIPE)
+                    if p.returncode != 0:
+                        return p.returncode
+                    transferred += lsize
+                    res_j = json.loads(p.stdout.decode("utf-8"))
+                    if res_j.get("backup_path"):
+                        backups.append(res_j["backup_path"])
+                if to_delete:
+                    dp = subprocess.run(
+                        ssh_argv(config, [config["switchyard"], "android", "delete-remote", args.device, *to_delete, "--lease-id", active_lease]),
+                        stdout=subprocess.PIPE,
+                    )
+                    if dp.returncode != 0:
+                        return dp.returncode
+            print(json.dumps({
+                "ok": True, "device_id": args.device, "remote_root": remote_clean, "dry_run": bool(args.dry_run),
+                "created": to_create, "updated": to_update, "unchanged_count": len(unchanged),
+                "deleted": to_delete, "backups": backups, "transferred_bytes": transferred,
+            }, indent=2))
+            return 0
+        finally:
+            if held_id:
+                subprocess.run(ssh_argv(config, [config["switchyard"], "lease", "release", held_id]),
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    if action == "shell":
+        if "--" not in rest:
+            return fail("usage: switchyard android shell DEVICE [--timeout N] [--wait N] -- CMD...")
+        idx = rest.index("--")
+        before, cmd = rest[:idx], rest[idx + 1:]
+        if not cmd:
+            return fail("android shell requires a command after '--'")
+        options = parser("android shell")
+        options.add_argument("device")
+        options.add_argument("--timeout", type=float, default=60.0)
+        _add_lease(options)
+        args = options.parse_args(before)
+        remote = [config["switchyard"], "android", "shell", args.device, "--timeout", str(args.timeout),
+                  *_android_lease_flags(args), "--", *cmd]
+        return passthrough(config, remote)
+
+    if action == "screenshot":
+        options = parser("android screenshot")
+        options.add_argument("device")
+        options.add_argument("--out")
+        options.add_argument("--publish-artifact", action="store_true")
+        options.add_argument("--project")
+        options.add_argument("--slug")
+        options.add_argument("--title")
+        _add_lease(options)
+        args = options.parse_args(rest)
+        remote = [config["switchyard"], "android", "screenshot", args.device, *_android_lease_flags(args)]
+        if args.publish_artifact:
+            remote.append("--publish-artifact")
+        if args.project:
+            remote += ["--project", args.project]
+        if args.slug:
+            remote += ["--slug", args.slug]
+        if args.title:
+            remote += ["--title", args.title]
+        if args.out:
+            remote += ["--out", "-"]
+            proc = subprocess.run(ssh_argv(config, remote), stdout=subprocess.PIPE)
+            if proc.returncode != 0:
+                return proc.returncode
+            if args.out == "-":
+                sys.stdout.buffer.write(proc.stdout)
+                sys.stdout.buffer.flush()
+            else:
+                dest = Path(args.out)
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(proc.stdout)
+                print(json.dumps({"ok": True, "device_id": args.device, "saved_to": str(dest), "size_bytes": len(proc.stdout)}, indent=2))
+            return 0
+        return passthrough(config, remote)
+
+    return fail(f"unknown android subcommand: {action}")
+
+
 HTTP_COMMANDS = {"enroll": enroll, "whoami": whoami, "unenroll": unenroll, "api": api, "http-lease": http_lease}
 
 
@@ -1378,9 +1625,9 @@ def main(argv=None):
             return HTTP_COMMANDS[command](rest)
         except HTTPFailure as error:
             return fail(error.message, error.code)
-    if command not in {"lease", "hosts", "fleet", "definitions", "operations", "artifact", "ai-quota", "compute", "mcp"}:
+    if command not in {"lease", "hosts", "fleet", "definitions", "operations", "artifact", "ai-quota", "compute", "android", "mcp"}:
         return fail(f"`{command}` is not available from a remote host. This client offers leases (lease run|hold|"
-                    "release|renew|status|list), compute (hosts|claim|run|queue|cancel), read-only hosts|fleet|definitions|operations, artifact, ai-quota and mcp over SSH, and "
+                    "release|renew|status|list), compute (hosts|claim|run|queue|cancel), android (devices|pair|install|push|pull|sync|shell|screenshot), read-only hosts|fleet|definitions|operations, artifact, ai-quota and mcp over SSH, and "
                     "enroll|whoami|api|http-lease|unenroll over HTTPS; run operations, shell and edits on the "
                     "control host.")
     config = load_config()
@@ -1392,6 +1639,8 @@ def main(argv=None):
         return ai_quota_cmd(config, rest)
     if command == "compute":
         return compute_cmd(config, rest)
+    if command == "android":
+        return android_cmd(config, rest)
     if command == "mcp":
         if rest:
             return fail("mcp takes no arguments")

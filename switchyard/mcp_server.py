@@ -28,6 +28,8 @@ REMOTE_TOOLS = frozenset({
     "artifact_publish", "artifact_list", "artifact_get", "artifact_delete",
     "ai_quota_get", "ai_quota_report",
     "compute_hosts", "compute_claim", "compute_queue", "compute_cancel",
+    "android_devices", "android_pair", "android_install", "android_push",
+    "android_pull", "android_sync", "android_shell", "android_screenshot",
 })
 
 
@@ -694,6 +696,207 @@ def create_mcp(
             return _compute().cancel(ticket_id)
         except KeyError as error:
             raise ValueError(str(error)) from None
+
+    # ---- unified Android USB & Wireless ADB hub -----------------------------------------------
+
+    def _android():
+        manager = service.android()
+        if manager is None:
+            raise ValueError("No Android hub is configured (create a sibling <catalog>.android.json file)")
+        return manager
+
+    def _android_owner(owner: str | None) -> str:
+        if owner:
+            return owner
+        if remote and origin_host:
+            return f"{origin_user or 'agent'}@{origin_host}:mcp"
+        return "switchyard:mcp"
+
+    @mcp.tool(annotations=annotations())
+    def android_devices(
+        probe: Annotated[bool, Field(strict=True)] = False,
+    ) -> dict[str, Any]:
+        """List configured Android devices across Switchyard's ADB bridges (USB + Wireless mDNS ADB),
+        lock states, unregistered transports, and active wireless pairing services."""
+        return _android().devices(probe_props=probe)
+
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False))
+    def android_pair(
+        address: Annotated[str, Field(strict=True, min_length=3, max_length=128)],
+        code: Annotated[str, Field(strict=True, min_length=6, max_length=6)],
+        bridge_host: ID | None = None,
+    ) -> dict[str, Any]:
+        """Pair an Android 11+ Wireless ADB device (host:port + 6-digit pairing code) on the bridge host."""
+        return _android().pair(address, code, bridge_host=bridge_host)
+
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False))
+    def android_install(
+        device_id: ID,
+        apk_path: Annotated[str, Field(strict=True, min_length=1, max_length=1024)] | None = None,
+        content_base64: Annotated[str, Field(strict=True, min_length=1)] | None = None,
+        replace: Annotated[bool, Field(strict=True)] = True,
+        grant: Annotated[bool, Field(strict=True)] = False,
+        downgrade: Annotated[bool, Field(strict=True)] = False,
+        lease_id: ID | None = None,
+        wait_seconds: Annotated[int, Field(strict=True, ge=0, le=600)] = 0,
+        owner: Annotated[str, Field(strict=True, min_length=1, max_length=256)] | None = None,
+        scope: Annotated[str, Field(strict=True, min_length=1, max_length=256)] | None = None,
+    ) -> dict[str, Any]:
+        """Install an APK onto a Switchyard Android device (USB or Wireless ADB) under an enforced per-device lease.
+        Supply apk_path (on the control host) or content_base64."""
+        import base64
+        from pathlib import Path
+        if bool(apk_path) == bool(content_base64):
+            raise ValueError("Supply exactly one of apk_path or content_base64")
+        raw = base64.b64decode(content_base64) if content_base64 else Path(apk_path).read_bytes()
+        return _android().install(
+            device_id,
+            raw,
+            replace=replace,
+            grant=grant,
+            downgrade=downgrade,
+            lease_id=lease_id,
+            wait_seconds=wait_seconds,
+            owner=_android_owner(owner),
+            scope=scope,
+        )
+
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False))
+    def android_push(
+        device_id: ID,
+        remote_path: Annotated[str, Field(strict=True, min_length=2, max_length=1024)],
+        content_text: str | None = None,
+        content_base64: str | None = None,
+        local_path: Annotated[str, Field(strict=True, min_length=1, max_length=1024)] | None = None,
+        backup: Annotated[bool, Field(strict=True)] = True,
+        lease_id: ID | None = None,
+        wait_seconds: Annotated[int, Field(strict=True, ge=0, le=600)] = 0,
+        owner: Annotated[str, Field(strict=True, min_length=1, max_length=256)] | None = None,
+        scope: Annotated[str, Field(strict=True, min_length=1, max_length=256)] | None = None,
+    ) -> dict[str, Any]:
+        """Push a config or data file to an Android device under an enforced per-device lease (backup=true by default)."""
+        import base64
+        from pathlib import Path
+        provided = sum(x is not None for x in (content_text, content_base64, local_path))
+        if provided != 1:
+            raise ValueError("Supply exactly one of content_text, content_base64, or local_path")
+        if content_text is not None:
+            raw = content_text.encode("utf-8")
+        elif content_base64 is not None:
+            raw = base64.b64decode(content_base64)
+        else:
+            raw = Path(local_path).read_bytes()
+        return _android().push(
+            device_id,
+            raw,
+            remote_path,
+            backup=backup,
+            lease_id=lease_id,
+            wait_seconds=wait_seconds,
+            owner=_android_owner(owner),
+            scope=scope,
+        )
+
+    @mcp.tool(annotations=annotations())
+    def android_pull(
+        device_id: ID,
+        remote_path: Annotated[str, Field(strict=True, min_length=2, max_length=1024)],
+        as_text: Annotated[bool, Field(strict=True)] = True,
+        lease_id: ID | None = None,
+        wait_seconds: Annotated[int, Field(strict=True, ge=0, le=600)] = 0,
+        owner: Annotated[str, Field(strict=True, min_length=1, max_length=256)] | None = None,
+        scope: Annotated[str, Field(strict=True, min_length=1, max_length=256)] | None = None,
+    ) -> dict[str, Any]:
+        """Pull a file from an Android device under a per-device lease (returns UTF-8 text or base64)."""
+        import base64
+        meta, raw = _android().pull(
+            device_id,
+            remote_path,
+            max_bytes=4 * 1024 * 1024,
+            lease_id=lease_id,
+            wait_seconds=wait_seconds,
+            owner=_android_owner(owner),
+            scope=scope,
+        )
+        if as_text:
+            return {**meta, "content_text": raw.decode("utf-8", errors="replace")}
+        return {**meta, "content_base64": base64.b64encode(raw).decode("ascii")}
+
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False))
+    def android_sync(
+        device_id: ID,
+        local_path: Annotated[str, Field(strict=True, min_length=1, max_length=1024)],
+        remote_root: Annotated[str, Field(strict=True, min_length=2, max_length=1024)],
+        dry_run: Annotated[bool, Field(strict=True)] = False,
+        backup: Annotated[bool, Field(strict=True)] = True,
+        delete: Annotated[bool, Field(strict=True)] = False,
+        lease_id: ID | None = None,
+        wait_seconds: Annotated[int, Field(strict=True, ge=0, le=600)] = 0,
+        owner: Annotated[str, Field(strict=True, min_length=1, max_length=256)] | None = None,
+        scope: Annotated[str, Field(strict=True, min_length=1, max_length=256)] | None = None,
+    ) -> dict[str, Any]:
+        """Synchronize a local config file or directory on the control host to an Android device (SHA-256 diff; changed files only)."""
+        return _android().sync(
+            device_id,
+            local_path,
+            remote_root,
+            dry_run=dry_run,
+            backup=backup,
+            delete=delete,
+            lease_id=lease_id,
+            wait_seconds=wait_seconds,
+            owner=_android_owner(owner),
+            scope=scope,
+        )
+
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False))
+    def android_shell(
+        device_id: ID,
+        argv: list[str] | None = None,
+        command: Annotated[str, Field(strict=True, min_length=1, max_length=2048)] | None = None,
+        timeout: Annotated[float, Field(ge=1.0, le=300.0)] = 60.0,
+        lease_id: ID | None = None,
+        wait_seconds: Annotated[int, Field(strict=True, ge=0, le=600)] = 0,
+        owner: Annotated[str, Field(strict=True, min_length=1, max_length=256)] | None = None,
+        scope: Annotated[str, Field(strict=True, min_length=1, max_length=256)] | None = None,
+    ) -> dict[str, Any]:
+        """Run a shell command on a Switchyard Android device (USB or Wireless ADB) under an enforced per-device lease."""
+        return _android().shell(
+            device_id,
+            argv=argv,
+            command=command,
+            timeout=timeout,
+            lease_id=lease_id,
+            wait_seconds=wait_seconds,
+            owner=_android_owner(owner),
+            scope=scope,
+        )
+
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False))
+    def android_screenshot(
+        device_id: ID,
+        publish_artifact: Annotated[bool, Field(strict=True)] = True,
+        project: ID | None = None,
+        slug: ID | None = None,
+        title: Annotated[str, Field(strict=True, min_length=1, max_length=160)] | None = None,
+        lease_id: ID | None = None,
+        wait_seconds: Annotated[int, Field(strict=True, ge=0, le=600)] = 0,
+        owner: Annotated[str, Field(strict=True, min_length=1, max_length=256)] | None = None,
+        scope: Annotated[str, Field(strict=True, min_length=1, max_length=256)] | None = None,
+    ) -> dict[str, Any]:
+        """Capture a PNG screenshot from an Android device under a lease and optionally publish it to Switchyard Artifacts."""
+        meta, _ = _android().screenshot(
+            device_id,
+            publish_artifact=publish_artifact,
+            project=project,
+            slug=slug,
+            title=title,
+            lease_id=lease_id,
+            wait_seconds=wait_seconds,
+            owner=_android_owner(owner),
+            scope=scope,
+        )
+        return meta
 
     return mcp
 

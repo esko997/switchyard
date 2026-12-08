@@ -7,7 +7,9 @@ import subprocess
 from pathlib import Path
 import sys
 
-from . import ai_quota, ansible_ops, artifacts, auth, compute, deploy, tokens
+from . import ai_quota, android_fleet, ansible_ops, artifacts, auth, compute, deploy, tokens
+from .android_bridge import BridgeError
+from .android_fleet import AndroidLeaseError
 from .core import Service
 from .leases import LeaseBusy
 
@@ -144,6 +146,7 @@ def main():
     artifacts.register_cli(commands)
     ai_quota.register_cli(commands)
     compute.register_cli(commands)
+    android_fleet.register_cli(commands)
     lease = commands.add_parser("lease", help="Attributed canonical device leases for agent commands")
     leases = lease.add_subparsers(dest="lease_command", required=True)
     for action in ("run", "hold", "attach"):
@@ -203,14 +206,14 @@ def main():
     # Split only lease run / compute run's explicit delimiter; argv is passed to Popen verbatim.
     arguments = sys.argv[1:]
     command_argv = []
-    for top in ("lease", "compute"):
-        if top in arguments and arguments[arguments.index(top) + 1:][:1] == ["run"] and "--" in arguments:
+    for top, action in (("lease", "run"), ("compute", "run"), ("android", "shell")):
+        if top in arguments and arguments[arguments.index(top) + 1:][:1] == [action] and "--" in arguments:
             delimiter = arguments.index("--")
             command_argv = arguments[delimiter + 1:]
             arguments = arguments[:delimiter]
             break
     args = parser.parse_args(arguments)
-    if args.command == "lease":
+    if args.command in {"lease", "compute", "android"}:
         args.catalog = args.catalog or os.environ.get("SWITCHYARD_CATALOG")
         args.collectors = args.collectors or os.environ.get("SWITCHYARD_COLLECTORS")
         args.operations = args.operations or os.environ.get("SWITCHYARD_OPERATIONS")
@@ -246,6 +249,13 @@ def main():
             service = Service(args.catalog, state_dir=args.state_dir, collectors_path=args.collectors,
                               operations_path=args.operations)
             print(json.dumps(compute.run_cli(args, service, command_argv), indent=2))
+            return
+        if args.command == "android":
+            service = Service(args.catalog, state_dir=args.state_dir, collectors_path=args.collectors,
+                              operations_path=args.operations)
+            result = android_fleet.run_cli(args, service, command_argv)
+            if result is not None:
+                print(json.dumps(result, indent=2))
             return
         if args.command == "container-service":
             from .service_stack import serve_stack
@@ -471,7 +481,7 @@ def main():
     except LeaseBusy as error:
         print(f"switchyard: {error}", file=sys.stderr)
         raise SystemExit(75) from error
-    except (ValueError, OSError, subprocess.SubprocessError) as error:
+    except (ValueError, OSError, subprocess.SubprocessError, BridgeError, AndroidLeaseError) as error:
         print(f"switchyard: {error}", file=sys.stderr)
         raise SystemExit(2) from error
 

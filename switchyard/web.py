@@ -185,6 +185,12 @@ ROUTES = (
     Route("POST", "/api/compute/claim", "desk", "_r_compute_claim"),
     Route("POST", "/api/compute/queue/{id}/cancel", "desk", "_r_compute_cancel",
           body_limit=MAX_SMALL_BODY_BYTES, empty_body=True),
+    # Opt-in unified Android USB & Wireless ADB hub.
+    Route("GET", "/api/android/devices", "read", "_r_android_devices"),
+    Route("POST", "/api/android/pair", "operator", "_r_android_pair", body_limit=MAX_SMALL_BODY_BYTES),
+    Route("POST", "/api/android/devices/{id}/shell", "operate", "_r_android_shell", body_limit=MAX_SMALL_BODY_BYTES),
+    Route("POST", "/api/android/devices/{id}/screenshot", "operate", "_r_android_screenshot",
+          body_limit=MAX_SMALL_BODY_BYTES, empty_body=True),
 )
 _COMPILED = [(route, route.pattern()) for route in ROUTES]
 
@@ -952,6 +958,99 @@ class _Handler(BaseHTTPRequestHandler):
         except OSError:
             raise AuthError(503, "Compute pool is unavailable") from None
         self._json(200, result)
+
+    # ---- opt-in unified Android USB & Wireless ADB hub -----------------------------------------
+
+    def _r_android_devices(self, groups: tuple, data: None) -> None:
+        from urllib.parse import parse_qs, urlsplit
+        from .android_bridge import BridgeError
+        qs = parse_qs(urlsplit(self.path).query)
+        probe = (qs.get("probe") or ["0"])[0] in {"1", "true", "yes"}
+        try:
+            manager = self.server.service.android()
+            if manager is None:
+                self._json(200, {"configured": False, "bridges": [], "devices": [], "unregistered": [], "pairing_services": []})
+                return
+            result = manager.devices(probe_props=probe)
+        except (ValueError, BridgeError) as error:
+            raise AuthError(409, str(error)) from None
+        except OSError:
+            raise AuthError(503, "Android hub is unavailable") from None
+        self._json(200, result)
+
+    def _r_android_pair(self, groups: tuple, data: dict[str, Any]) -> None:
+        from .android_bridge import BridgeError
+        if not set(data) <= {"address", "code", "bridge_host"}:
+            raise AuthError(400, "Only address, code, and optional bridge_host are accepted")
+        manager = self.server.service.android()
+        if manager is None:
+            raise AuthError(404, "No Android hub is configured")
+        try:
+            result = manager.pair(
+                str(data.get("address") or ""),
+                str(data.get("code") or ""),
+                bridge_host=data.get("bridge_host"),
+            )
+        except (ValueError, BridgeError) as error:
+            raise AuthError(400, str(error)) from None
+        self._json(200, result)
+
+    def _r_android_shell(self, groups: tuple, data: dict[str, Any]) -> None:
+        from .android_bridge import BridgeError
+        from .android_fleet import AndroidLeaseError
+        allowed = {"argv", "command", "timeout", "lease_id", "wait_seconds", "scope"}
+        if not set(data) <= allowed:
+            raise AuthError(400, "Unsupported android shell fields")
+        manager = self.server.service.android()
+        if manager is None:
+            raise AuthError(404, "No Android hub is configured")
+        try:
+            result = manager.shell(
+                groups[0],
+                argv=data.get("argv"),
+                command=data.get("command"),
+                timeout=float(data.get("timeout", 60.0)),
+                lease_id=data.get("lease_id"),
+                wait_seconds=int(data.get("wait_seconds", 0)),
+                owner=self.identity.actor,
+                scope=data.get("scope"),
+            )
+        except LeaseBusy as error:
+            raise AuthError(409, str(error)) from None
+        except AndroidLeaseError as error:
+            raise AuthError(403, str(error)) from None
+        except (ValueError, BridgeError) as error:
+            raise AuthError(400, str(error)) from None
+        self._json(200, result)
+
+    def _r_android_screenshot(self, groups: tuple, data: dict[str, Any]) -> None:
+        from .android_bridge import BridgeError
+        from .android_fleet import AndroidLeaseError
+        allowed = {"publish_artifact", "project", "slug", "title", "lease_id", "wait_seconds", "scope"}
+        if not set(data) <= allowed:
+            raise AuthError(400, "Unsupported android screenshot fields")
+        manager = self.server.service.android()
+        if manager is None:
+            raise AuthError(404, "No Android hub is configured")
+        try:
+            meta, _ = manager.screenshot(
+                groups[0],
+                publish_artifact=bool(data.get("publish_artifact", True)),
+                project=data.get("project"),
+                slug=data.get("slug"),
+                title=data.get("title"),
+                lease_id=data.get("lease_id"),
+                wait_seconds=int(data.get("wait_seconds", 0)),
+                owner=self.identity.actor,
+                scope=data.get("scope"),
+            )
+        except LeaseBusy as error:
+            raise AuthError(409, str(error)) from None
+        except AndroidLeaseError as error:
+            raise AuthError(403, str(error)) from None
+        except (ValueError, BridgeError) as error:
+            raise AuthError(400, str(error)) from None
+        self._json(200, meta)
 
     def _r_lan_url_plan(self, groups: tuple, data: dict[str, Any]) -> None:
         try:
