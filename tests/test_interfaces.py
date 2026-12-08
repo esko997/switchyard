@@ -82,6 +82,7 @@ TOOL_NAMES = {
     "compute_hosts", "compute_claim", "compute_queue", "compute_cancel",
     "android_devices", "android_pair", "android_install", "android_push",
     "android_pull", "android_sync", "android_shell", "android_screenshot",
+    "android_nodes", "android_stage_apk", "android_node_push", "android_file_jobs",
 }
 
 def read_fleet_event(response: http.client.HTTPResponse) -> dict:
@@ -1155,6 +1156,7 @@ class MCPInterfaceTests(unittest.IsolatedAsyncioTestCase):
                                 "ai_quota_report",
                                 "compute_claim", "compute_cancel",
                                 "android_pair", "android_install", "android_push", "android_sync", "android_shell", "android_screenshot",
+                                "android_stage_apk", "android_node_push",
                             })
                             self.assertIs(tool.annotations.openWorldHint, name in {
                                 "collect_host", "inspect_workload", "execute_operation", "shell", "inspect_fleet_keys", "execute_fleet_keys",

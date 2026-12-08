@@ -433,6 +433,11 @@ class Service:
             return None
         return AndroidFleetManager(self, config)
 
+    def android_nodes(self):
+        """Android companion node telemetry, APK deploy inbox, and remote config file jobs."""
+        from .android_nodes import AndroidNodeStore
+        return AndroidNodeStore(self._state_dir)
+
     def _deployed_workloads(self) -> list[dict]:
         """Deployed records of the workload store, each with its current deploy journal placement.
 

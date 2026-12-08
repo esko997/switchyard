@@ -395,6 +395,8 @@ class AndroidFleetManager:
                 bridge_errors[bid] = str(exc)
 
         known_serials = {dev["serial"] for dev in configured.values()}
+        nodes_data = self._service.android_nodes().list_nodes()
+        nodes_by_id = {n["device_id"]: n for n in nodes_data.get("nodes", [])}
         device_rows: list[dict[str, Any]] = []
         for did, dev in sorted(configured.items()):
             bid = dev["bridge_host"]
@@ -438,6 +440,10 @@ class AndroidFleetManager:
             lock_row = locks_by_label.get(label) or {}
             cur_lease = lock_row.get("current") or lock_row.get("switchyard_lease")
             props = (chosen or {}).get("props") or {}
+            node = nodes_by_id.pop(did, None)
+            if not online and node and node.get("status") == "online":
+                online = True
+                transport_kind = f"node-{node.get('network_route') or 'https'}"
 
             device_rows.append({
                 "device_id": did,
@@ -451,17 +457,48 @@ class AndroidFleetManager:
                 "usb_attached": usb_match is not None and usb_match.get("state") == "device",
                 "wireless_available": (wifi_match is not None) or (mdns_match is not None),
                 "allow_wireless": dev["allow_wireless"],
-                "model": props.get("model") or (chosen or {}).get("model"),
-                "android_release": props.get("release"),
-                "sdk_int": props.get("sdk"),
-                "abi": props.get("abi"),
-                "battery": props.get("battery"),
+                "model": props.get("model") or (chosen or {}).get("model") or (node or {}).get("model"),
+                "android_release": props.get("release") or (node or {}).get("android_release"),
+                "sdk_int": props.get("sdk") or (node or {}).get("sdk_int"),
+                "abi": props.get("abi") or (node or {}).get("abi"),
+                "battery": props.get("battery") or (node or {}).get("battery"),
+                "storage": (node or {}).get("storage"),
+                "node": node,
                 "lock_state": "blocked" if lock_row.get("blocked") else (lock_row.get("state") or "free"),
                 "lock_owner": cur_lease.get("owner") if isinstance(cur_lease, dict) else None,
                 "lock_scope": cur_lease.get("scope") if isinstance(cur_lease, dict) else None,
                 "tags": dev["tags"],
-                "sync_roots": dev["sync_roots"],
+                "sync_roots": sorted(set(dev["sync_roots"]) | set((node or {}).get("sync_roots") or [])),
                 "notes": dev.get("notes"),
+            })
+
+        # Include companion-only nodes (e.g. personal phones enrolled over LAN/Tailscale without ADB config)
+        for did, node in sorted(nodes_by_id.items()):
+            device_rows.append({
+                "device_id": did,
+                "name": node.get("model") or did,
+                "serial": None,
+                "bridge_host": None,
+                "bridge_error": None,
+                "online": node.get("status") == "online",
+                "transport_kind": f"node-{node.get('network_route') or 'https'}" if node.get("status") == "online" else "node-offline",
+                "transport_target": node.get("source_ip"),
+                "usb_attached": False,
+                "wireless_available": False,
+                "allow_wireless": False,
+                "model": node.get("model"),
+                "android_release": node.get("android_release"),
+                "sdk_int": node.get("sdk_int"),
+                "abi": node.get("abi"),
+                "battery": node.get("battery"),
+                "storage": node.get("storage"),
+                "node": node,
+                "lock_state": "free",
+                "lock_owner": None,
+                "lock_scope": None,
+                "tags": ["companion-node"],
+                "sync_roots": node.get("sync_roots") or [],
+                "notes": None,
             })
 
         unregistered: list[dict[str, Any]] = []
@@ -949,12 +986,82 @@ def register_cli(commands) -> None:
     shot_p.add_argument("--title", default=None, help="Artifact title (with --publish-artifact)")
     _add_lease_opts(shot_p)
 
+    # Companion node management (works unplugged & over Tailscale)
+    sub.add_parser("nodes", help="List enrolled Android companion nodes, staged APKs, and pending file jobs")
+
+    stage_p = sub.add_parser("stage-apk", help="Stage an APK in Switchyard's Deploy Inbox for companion Android devices")
+    stage_p.add_argument("apk", help="Path to local APK file, or '-' to read raw bytes from stdin")
+    stage_p.add_argument("--target", action="append", required=True, help="Target device ID or '*' for all nodes (repeatable)")
+    stage_p.add_argument("--filename", default=None, help="APK filename (required when reading from stdin)")
+    stage_p.add_argument("--label", default=None, help="Display label for the APK update")
+    stage_p.add_argument("--package", default=None, help="Android applicationId / package name")
+    stage_p.add_argument("--version", default=None, help="Version name (e.g. 0.2.0)")
+    stage_p.add_argument("--version-code", type=int, default=None, help="Integer versionCode")
+    stage_p.add_argument("--notes", default=None, help="Release notes shown on the Android device")
+    stage_p.add_argument("--origin-host", default=None, help="Originating host ID")
+
+    apks_p = sub.add_parser("apks", help="List staged APKs in Switchyard's Deploy Inbox")
+    apks_p.add_argument("--device", default=None, help="Filter by device ID")
+
+    del_apk_p = sub.add_parser("delete-apk", help="Remove a staged APK and its inbox assignments")
+    del_apk_p.add_argument("apk_id")
+
+    npush_p = sub.add_parser("node-push", help="Queue a config file push for an unplugged/Tailscale Android companion node")
+    npush_p.add_argument("device", help="Android companion device ID")
+    npush_p.add_argument("source", help="Local file path, or '-' to read raw bytes from stdin")
+    npush_p.add_argument("remote_path", help="Destination path inside the device's allowlisted sync roots")
+    npush_p.add_argument("--no-backup", action="store_true", help="Do not back up an existing file on the device")
+    npush_p.add_argument("--origin-host", default=None, help="Originating host ID")
+
+    npull_p = sub.add_parser("node-pull", help="Queue a config file pull from an unplugged/Tailscale Android companion node")
+    npull_p.add_argument("device", help="Android companion device ID")
+    npull_p.add_argument("remote_path", help="Source path inside the device's allowlisted sync roots")
+    npull_p.add_argument("--origin-host", default=None, help="Originating host ID")
+
+    jobs_p = sub.add_parser("file-jobs", help="List queued and completed companion node file jobs")
+    jobs_p.add_argument("--device", default=None, help="Filter by device ID")
+
 
 def run_cli(args, service, command_argv: list[str] | None = None) -> dict[str, Any] | None:
+    cmd = args.android_command
+    nodes = service.android_nodes()
+    if cmd == "nodes":
+        return nodes.list_nodes()
+    if cmd == "stage-apk":
+        raw = sys.stdin.buffer.read() if args.apk == "-" else Path(args.apk).read_bytes()
+        fname = args.filename or ("app.apk" if args.apk == "-" else Path(args.apk).name)
+        return nodes.stage_apk(
+            raw,
+            filename=fname,
+            target_devices=list(args.target),
+            label=args.label,
+            package_name=args.package,
+            version_name=args.version,
+            version_code=args.version_code,
+            notes=args.notes,
+            origin_host=args.origin_host,
+        )
+    if cmd == "apks":
+        return nodes.list_apks(device_id=args.device)
+    if cmd == "delete-apk":
+        return nodes.delete_apk(args.apk_id)
+    if cmd == "node-push":
+        raw = sys.stdin.buffer.read() if args.source == "-" else Path(args.source).read_bytes()
+        return nodes.queue_file_push(
+            args.device,
+            raw,
+            args.remote_path,
+            backup=not args.no_backup,
+            origin_host=args.origin_host,
+        )
+    if cmd == "node-pull":
+        return nodes.queue_file_pull(args.device, args.remote_path, origin_host=args.origin_host)
+    if cmd == "file-jobs":
+        return nodes.list_file_jobs(device_id=args.device)
+
     manager = service.android()
     if manager is None:
         raise ValueError("No Android hub is configured (create a sibling <catalog>.android.json file)")
-    cmd = args.android_command
     if cmd == "devices":
         return manager.devices(probe_props=bool(args.probe))
     if cmd == "pair":

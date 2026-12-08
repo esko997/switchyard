@@ -30,6 +30,7 @@ REMOTE_TOOLS = frozenset({
     "compute_hosts", "compute_claim", "compute_queue", "compute_cancel",
     "android_devices", "android_pair", "android_install", "android_push",
     "android_pull", "android_sync", "android_shell", "android_screenshot",
+    "android_nodes", "android_stage_apk", "android_node_push", "android_file_jobs",
 })
 
 
@@ -897,6 +898,76 @@ def create_mcp(
             scope=scope,
         )
         return meta
+
+    @mcp.tool(annotations=annotations())
+    def android_nodes() -> dict[str, Any]:
+        """List enrolled Android companion nodes (LAN & Tailscale telemetry), staged APK inbox releases, and pending file jobs."""
+        return service.android_nodes().list_nodes()
+
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False))
+    def android_stage_apk(
+        target_devices: list[str],
+        apk_path: Annotated[str, Field(strict=True, min_length=1, max_length=1024)] | None = None,
+        content_base64: Annotated[str, Field(strict=True, min_length=1)] | None = None,
+        filename: Annotated[str, Field(strict=True, min_length=1, max_length=120)] | None = None,
+        label: Annotated[str, Field(strict=True, min_length=1, max_length=160)] | None = None,
+        package_name: Annotated[str, Field(strict=True, min_length=1, max_length=128)] | None = None,
+        version_name: Annotated[str, Field(strict=True, min_length=1, max_length=64)] | None = None,
+        version_code: Annotated[int, Field(strict=True, ge=1)] | None = None,
+        notes: Annotated[str, Field(strict=True, min_length=1, max_length=512)] | None = None,
+    ) -> dict[str, Any]:
+        """Stage an APK into Switchyard's Deploy Inbox for one or more companion Android devices (or ['*'] for all)."""
+        import base64
+        from pathlib import Path
+        if bool(apk_path) == bool(content_base64):
+            raise ValueError("Supply exactly one of apk_path or content_base64")
+        raw = base64.b64decode(content_base64) if content_base64 else Path(apk_path).read_bytes()
+        fname = filename or (Path(apk_path).name if apk_path else "app.apk")
+        return service.android_nodes().stage_apk(
+            raw,
+            filename=fname,
+            target_devices=target_devices,
+            label=label,
+            package_name=package_name,
+            version_name=version_name,
+            version_code=version_code,
+            notes=notes,
+            origin_host=origin_host,
+        )
+
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False))
+    def android_node_push(
+        device_id: ID,
+        remote_path: Annotated[str, Field(strict=True, min_length=2, max_length=1024)],
+        content_text: str | None = None,
+        content_base64: str | None = None,
+        local_path: Annotated[str, Field(strict=True, min_length=1, max_length=1024)] | None = None,
+        backup: Annotated[bool, Field(strict=True)] = True,
+    ) -> dict[str, Any]:
+        """Queue a config file push for an unplugged/Tailscale Android companion node (applied inside the device's allowlisted sync roots)."""
+        import base64
+        from pathlib import Path
+        provided = sum(x is not None for x in (content_text, content_base64, local_path))
+        if provided != 1:
+            raise ValueError("Supply exactly one of content_text, content_base64, or local_path")
+        if content_text is not None:
+            raw = content_text.encode("utf-8")
+        elif content_base64 is not None:
+            raw = base64.b64decode(content_base64)
+        else:
+            raw = Path(local_path).read_bytes()
+        return service.android_nodes().queue_file_push(
+            device_id,
+            raw,
+            remote_path,
+            backup=backup,
+            origin_host=origin_host,
+        )
+
+    @mcp.tool(annotations=annotations())
+    def android_file_jobs(device_id: ID | None = None) -> dict[str, Any]:
+        """Inspect queued and completed companion-node config file sync jobs."""
+        return service.android_nodes().list_file_jobs(device_id=device_id)
 
     return mcp
 

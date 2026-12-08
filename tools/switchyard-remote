@@ -1607,6 +1607,84 @@ def android_cmd(config, argv):
             return 0
         return passthrough(config, remote)
 
+    if action == "nodes":
+        parser("android nodes").parse_args(rest)
+        return passthrough(config, [config["switchyard"], "android", "nodes"])
+
+    if action == "stage-apk":
+        options = parser("android stage-apk")
+        options.add_argument("apk")
+        options.add_argument("--target", action="append", required=True)
+        options.add_argument("--filename")
+        options.add_argument("--label")
+        options.add_argument("--package")
+        options.add_argument("--version")
+        options.add_argument("--version-code", type=int)
+        options.add_argument("--notes")
+        args = options.parse_args(rest)
+        raw = sys.stdin.buffer.read() if args.apk == "-" else Path(args.apk).read_bytes()
+        if not raw:
+            return fail("APK file is empty")
+        fname = args.filename or ("app.apk" if args.apk == "-" else Path(args.apk).name)
+        remote = [config["switchyard"], "android", "stage-apk", "-", "--filename", fname, *origin_args(config)]
+        for t in args.target:
+            remote += ["--target", t]
+        if args.label:
+            remote += ["--label", args.label]
+        if args.package:
+            remote += ["--package", args.package]
+        if args.version:
+            remote += ["--version", args.version]
+        if args.version_code is not None:
+            remote += ["--version-code", str(args.version_code)]
+        if args.notes:
+            remote += ["--notes", args.notes]
+        return subprocess.run(ssh_argv(config, remote), input=raw).returncode
+
+    if action == "apks":
+        options = parser("android apks")
+        options.add_argument("--device")
+        args = options.parse_args(rest)
+        remote = [config["switchyard"], "android", "apks"]
+        if args.device:
+            remote += ["--device", args.device]
+        return passthrough(config, remote)
+
+    if action == "delete-apk":
+        options = parser("android delete-apk")
+        options.add_argument("apk_id")
+        args = options.parse_args(rest)
+        return passthrough(config, [config["switchyard"], "android", "delete-apk", args.apk_id])
+
+    if action == "node-push":
+        options = parser("android node-push")
+        options.add_argument("device")
+        options.add_argument("source")
+        options.add_argument("remote_path")
+        options.add_argument("--no-backup", action="store_true")
+        args = options.parse_args(rest)
+        raw = sys.stdin.buffer.read() if args.source == "-" else Path(args.source).read_bytes()
+        remote = [config["switchyard"], "android", "node-push", args.device, "-", args.remote_path, *origin_args(config)]
+        if args.no_backup:
+            remote.append("--no-backup")
+        return subprocess.run(ssh_argv(config, remote), input=raw).returncode
+
+    if action == "node-pull":
+        options = parser("android node-pull")
+        options.add_argument("device")
+        options.add_argument("remote_path")
+        args = options.parse_args(rest)
+        return passthrough(config, [config["switchyard"], "android", "node-pull", args.device, args.remote_path, *origin_args(config)])
+
+    if action == "file-jobs":
+        options = parser("android file-jobs")
+        options.add_argument("--device")
+        args = options.parse_args(rest)
+        remote = [config["switchyard"], "android", "file-jobs"]
+        if args.device:
+            remote += ["--device", args.device]
+        return passthrough(config, remote)
+
     return fail(f"unknown android subcommand: {action}")
 
 

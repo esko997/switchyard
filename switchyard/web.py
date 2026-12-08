@@ -69,7 +69,7 @@ _CONTENT_TYPES = {"html": "text/html; charset=utf-8", "js": "text/javascript; ch
                   "png": "image/png", "ico": "image/x-icon"}
 SESSION_COOKIE = {True: "__Host-switchyard-session", False: "switchyard-session"}
 CSRF_HEADER = "X-Switchyard-CSRF"
-AUTHORITIES = ("public", "read", "lease", "quota", "operate", "desk", "operator", "self")
+AUTHORITIES = ("public", "read", "lease", "quota", "android_node", "operate", "desk", "operator", "self")
 
 
 @dataclass(frozen=True)
@@ -185,12 +185,22 @@ ROUTES = (
     Route("POST", "/api/compute/claim", "desk", "_r_compute_claim"),
     Route("POST", "/api/compute/queue/{id}/cancel", "desk", "_r_compute_cancel",
           body_limit=MAX_SMALL_BODY_BYTES, empty_body=True),
-    # Opt-in unified Android USB & Wireless ADB hub.
+    # Opt-in unified Android USB & Wireless ADB hub + Companion Node inbox/telemetry.
     Route("GET", "/api/android/devices", "read", "_r_android_devices"),
     Route("POST", "/api/android/pair", "operator", "_r_android_pair", body_limit=MAX_SMALL_BODY_BYTES),
     Route("POST", "/api/android/devices/{id}/shell", "operate", "_r_android_shell", body_limit=MAX_SMALL_BODY_BYTES),
     Route("POST", "/api/android/devices/{id}/screenshot", "operate", "_r_android_screenshot",
           body_limit=MAX_SMALL_BODY_BYTES, empty_body=True),
+    Route("GET", "/api/android/nodes", "read", "_r_android_nodes"),
+    Route("GET", "/api/android/nodes/{id}/inbox", "read", "_r_android_node_inbox"),
+    Route("POST", "/api/android/nodes/{id}/heartbeat", "android_node", "_r_android_node_heartbeat",
+          body_limit=32768),
+    Route("POST", "/api/android/nodes/{id}/inbox/{id}/ack", "android_node", "_r_android_node_ack",
+          body_limit=MAX_SMALL_BODY_BYTES),
+    Route("GET", "/api/android/apks/{id}/download", "read", "_r_android_apk_download"),
+    Route("GET", "/api/android/file-jobs/{id}/payload", "android_node", "_r_android_file_job_payload"),
+    Route("POST", "/api/android/nodes/{id}/file-jobs/{id}/result", "android_node", "_r_android_file_job_result",
+          body_limit=24 * 1024 * 1024),
 )
 _COMPILED = [(route, route.pattern()) for route in ROUTES]
 
@@ -676,6 +686,9 @@ class _Handler(BaseHTTPRequestHandler):
         elif level == "quota":
             if kind == "key" and scope not in {"lease", "operate"}:
                 raise AuthError(403, f"A {scope} key cannot report AI quota")
+        elif level == "android_node":
+            if kind == "key" and scope not in {"lease", "operate"}:
+                raise AuthError(403, f"A {scope} key cannot act as a managed Android node (enroll a device lease key)")
         elif level == "operate":
             if kind == "key" and scope != "operate":
                 raise AuthError(403, f"A {scope} key cannot run operations")
@@ -1051,6 +1064,114 @@ class _Handler(BaseHTTPRequestHandler):
         except (ValueError, BridgeError) as error:
             raise AuthError(400, str(error)) from None
         self._json(200, meta)
+
+    # ---- Android companion node telemetry, APK deploy inbox & file jobs ------------------------
+
+    def _require_android_node_scope(self, device_id: str) -> None:
+        if self.identity.kind == "key":
+            allowed = set((self.identity.key or {}).get("hosts") or [])
+            if device_id not in allowed:
+                raise AuthError(403, f"This key is not authorized for Android device {device_id}")
+
+    def _r_android_nodes(self, groups: tuple, data: None) -> None:
+        self._json(200, self.server.service.android_nodes().list_nodes())
+
+    def _r_android_node_inbox(self, groups: tuple, data: None) -> None:
+        try:
+            self._json(200, self.server.service.android_nodes().inbox(groups[0]))
+        except ValueError as error:
+            raise AuthError(400, str(error)) from None
+
+    def _r_android_node_heartbeat(self, groups: tuple, data: dict[str, Any]) -> None:
+        device_id = groups[0]
+        self._require_android_node_scope(device_id)
+        try:
+            key_id = (self.identity.key or {}).get("id") if self.identity.kind == "key" else None
+            result = self.server.service.android_nodes().heartbeat(
+                device_id,
+                data,
+                source_ip=self.client_address[0],
+                key_id=key_id,
+            )
+        except ValueError as error:
+            raise AuthError(400, str(error)) from None
+        self._json(200, result)
+
+    def _r_android_node_ack(self, groups: tuple, data: dict[str, Any]) -> None:
+        device_id, assignment_id = groups[0], groups[1]
+        self._require_android_node_scope(device_id)
+        if not set(data) <= {"status", "message"}:
+            raise AuthError(400, "Only status and optional message are accepted")
+        try:
+            result = self.server.service.android_nodes().ack_apk(
+                device_id,
+                assignment_id,
+                status=str(data.get("status") or ""),
+                message=data.get("message"),
+            )
+        except KeyError:
+            self.send_error(404)
+            return
+        except ValueError as error:
+            raise AuthError(400, str(error)) from None
+        self._json(200, result)
+
+    def _r_android_apk_download(self, groups: tuple, data: None) -> None:
+        try:
+            record, blob_path = self.server.service.android_nodes().get_apk_blob(groups[0])
+            raw = blob_path.read_bytes()
+        except (KeyError, FileNotFoundError):
+            self.send_error(404)
+            return
+        safe = re.sub(r"[^A-Za-z0-9._-]", "_", record["filename"])
+        headers = [
+            ("Content-Disposition", f'attachment; filename="{safe}"'),
+            ("X-Content-SHA256", record["sha256"]),
+        ]
+        self._send(200, raw, "application/vnd.android.package-archive", headers)
+
+    def _r_android_file_job_payload(self, groups: tuple, data: None) -> None:
+        try:
+            job, blob_path = self.server.service.android_nodes().get_file_job_blob(groups[0])
+            self._require_android_node_scope(job["device_id"])
+            raw = blob_path.read_bytes()
+        except AuthError:
+            raise
+        except (KeyError, FileNotFoundError):
+            self.send_error(404)
+            return
+        headers = [("X-Content-SHA256", job["sha256"] or "")]
+        self._send(200, raw, "application/octet-stream", headers)
+
+    def _r_android_file_job_result(self, groups: tuple, data: dict[str, Any]) -> None:
+        import base64
+        device_id, job_id = groups[0], groups[1]
+        self._require_android_node_scope(device_id)
+        if not set(data) <= {"status", "backup_path", "error", "content_base64"}:
+            raise AuthError(400, "Unsupported file job result fields")
+        pulled = None
+        if data.get("content_base64") is not None:
+            if not isinstance(data["content_base64"], str):
+                raise AuthError(400, "content_base64 must be a string")
+            try:
+                pulled = base64.b64decode(data["content_base64"], validate=True)
+            except Exception:
+                raise AuthError(400, "Invalid base64 payload") from None
+        try:
+            result = self.server.service.android_nodes().complete_file_job(
+                device_id,
+                job_id,
+                status=str(data.get("status") or ""),
+                backup_path=data.get("backup_path"),
+                error=data.get("error"),
+                pulled_bytes=pulled,
+            )
+        except KeyError:
+            self.send_error(404)
+            return
+        except ValueError as error:
+            raise AuthError(400, str(error)) from None
+        self._json(200, result)
 
     def _r_lan_url_plan(self, groups: tuple, data: dict[str, Any]) -> None:
         try:
