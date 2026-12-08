@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import hashlib
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -286,6 +287,15 @@ class AndroidNodeStore:
         route = _clean_text(data.get("network_route"), "network_route", 32)
         if route is not None and route not in {"lan", "tailscale", "unknown"}:
             raise ValueError("network_route must be lan, tailscale, or unknown")
+        if (route is None or route == "unknown") and source_ip:
+            try:
+                addr = ipaddress.ip_address(source_ip)
+                if addr in ipaddress.ip_network("100.64.0.0/10"):
+                    route = "tailscale"
+                elif addr.is_private:
+                    route = "lan"
+            except ValueError:
+                pass
 
         now = float(self._clock())
         conn = self._connect(create=True)
