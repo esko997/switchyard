@@ -123,13 +123,17 @@ printf 'end\n'
 '''
 
 
+def _build_script(config):
+    return (_SCRIPT.replace("@SERIAL@", shlex.quote(config["serial"]))
+            .replace("@PACKAGES@", " ".join(shlex.quote(p) for p in config["packages"]))
+            .replace("@PACKAGE_TEXT@", shlex.quote(" ".join(config["packages"]))))
+
+
 def _command(config):
     if (not SDK_ADB.is_absolute() or SDK_ADB != SDK_ADB.resolve(strict=True)
             or not SDK_ADB.is_file() or not os.access(SDK_ADB, os.X_OK)):
         raise ValueError("Android observation requires an existing canonical SDK platform-tools/adb executable")
-    script = (_SCRIPT.replace("@SERIAL@", shlex.quote(config["serial"]))
-              .replace("@PACKAGES@", " ".join(shlex.quote(p) for p in config["packages"]))
-              .replace("@PACKAGE_TEXT@", shlex.quote(" ".join(config["packages"]))))
+    script = _build_script(config)
     # Explicit -H selects a remote-server client: it refuses a missing server
     # instead of starting one. Loopback is fixed, never a configurable target.
     return [str(SDK_ADB), "-s", config["serial"], "-H", "127.0.0.1", "-P", "5037",
