@@ -521,6 +521,30 @@ class Service:
         return self._mutate_hosts(expected_revision, change, record["id"])
 
     @_snapshot_view
+    def ensure_android_host(self, host_id: str, *, name: str | None = None) -> dict:
+        """Idempotently register a declared-only Android companion host (operator approval only)."""
+        existing = next((r for r in self._registry_state["hosts"] if r["id"] == host_id), None)
+        if existing is not None:
+            return deepcopy(existing)
+        display = (name or "").strip() or host_id
+        # Strip trailing ` [node:<id>]` tag from Switchyard Android enrollment names for clean host labels.
+        display = re.sub(r"\s*\[node:[a-z0-9-]+\]\s*$", "", display).strip() or host_id
+        record = {
+            "id": host_id,
+            "name": display[:128],
+            "platform": "android",
+            "architecture": "aarch64",
+            "capabilities": ["android"],
+            "notes": "Enrolled Android companion device.",
+            "provenance": "Registered during operator enrollment approval.",
+            "collector": None,
+            "host_keys": [],
+            "connection_revision": 1,
+            "verified_revision": None,
+        }
+        return self.add_host(record, expected_revision=self._registry_state["revision"])["host"]
+
+    @_snapshot_view
     def remove_host(self, host_id, *, expected_revision):
         self._host_record(host_id)
         def change(records, db):

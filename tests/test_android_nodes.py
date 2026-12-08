@@ -135,6 +135,44 @@ class AndroidNodeStoreTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.store.heartbeat("handheld-a", {"capabilities": ["root_shell"]})
 
+    def test_operator_approval_can_register_new_android_host(self):
+        from switchyard.auth import Auth, AuthError, Identity, bearer_sha256, registry_hosts_of
+
+        svc = Service(EXAMPLE_CATALOG, state_dir=self.root / "svc-state")
+        auth = Auth(
+            svc.state_dir,
+            registry_hosts=registry_hosts_of(svc),
+            register_android_host=svc.ensure_android_host,
+        )
+        bearer = "sy1_" + "A" * 43
+        enr = auth.create_enrollment(
+            {
+                "name": "My Phone [node:my-phone]",
+                "user": "android",
+                "scope": "lease",
+                "hosts": ["my-phone"],
+                "key_sha256": bearer_sha256(bearer),
+                "client": "switchyard-android/0.2.0",
+            },
+            source_address="192.0.2.5",
+            leaf_sha256="a" * 64,
+            base_url="https://switchyard.example.lan:8712",
+        )
+        # Without register_android, unknown host fails
+        with self.assertRaises(ValueError):
+            auth.approve(enr["id"], Identity("operator", username="op"))
+        # Non-operator cannot register hosts
+        with self.assertRaises(AuthError):
+            auth.approve(enr["id"], Identity("local"), register_android=True)
+        # Operator with register_android=True registers the host cleanly and issues the key
+        key = auth.approve(enr["id"], Identity("operator", username="op"), register_android=True)
+        self.assertEqual(key["scope"], "lease")
+        self.assertEqual(key["hosts"], ["my-phone"])
+        registered = next((h for h in svc.hosts()["hosts"] if h["id"] == "my-phone"), None)
+        self.assertIsNotNone(registered)
+        self.assertEqual(registered["platform"], "android")
+        self.assertEqual(registered["name"], "My Phone")
+
 
 if __name__ == "__main__":
     unittest.main()

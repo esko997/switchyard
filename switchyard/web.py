@@ -1284,8 +1284,8 @@ class _Handler(BaseHTTPRequestHandler):
         self._json(200, self.server.auth.enrollments())
 
     def _r_approve(self, groups: tuple, data: dict[str, Any]) -> None:
-        if not set(data) <= {"scope", "hosts", "expires_in_days", "label"}:
-            raise AuthError(400, "Only scope, hosts, expires_in_days and label are accepted")
+        if not set(data) <= {"scope", "hosts", "expires_in_days", "label", "register_android"}:
+            raise AuthError(400, "Only scope, hosts, expires_in_days, label and register_android are accepted")
         try:
             key = self.server.auth.approve(groups[0], self.identity, **data)
         except ValueError as error:
@@ -1897,7 +1897,11 @@ def create_server(
             server.service.redact_commands = True  # Shell scripts in receipts stay on the control host.
             server.allowed_clients = network
         else:
-            server.auth = Auth(root, registry_hosts=lambda: [record["id"] for record in service.hosts()["hosts"]])
+            server.auth = Auth(
+                root,
+                registry_hosts=lambda: [record["id"] for record in service.hosts()["hosts"]],
+                register_android_host=getattr(service, "ensure_android_host", None),
+            )
             if lan:
                 enable_https(server, root, names, network)
             else:

@@ -3259,7 +3259,17 @@
     if (!access.drafts.has(item.id)) {
       const allowed = allowedScopes(item.requested_scope);
       const registry = new Set(array(fleet?.hosts).map((host) => host.id));
-      access.drafts.set(item.id, { scope: allowed[allowed.length - 1], hosts: new Set(strings(item.requested_hosts).filter((id) => registry.has(id))), days: "90", label: "" });
+      const missing = strings(item.requested_hosts).filter((id) => !registry.has(id));
+      const isAndroidClient = typeof item.client === "string" && item.client.startsWith("switchyard-android/");
+      const autoReg = isOperator() && missing.length > 0 && isAndroidClient;
+      const initialHosts = new Set(strings(item.requested_hosts).filter((id) => registry.has(id) || autoReg));
+      access.drafts.set(item.id, {
+        scope: allowed[allowed.length - 1],
+        hosts: initialHosts,
+        registerAndroid: autoReg,
+        days: "90",
+        label: "",
+      });
     }
     return access.drafts.get(item.id);
   }
@@ -3295,7 +3305,26 @@
     hostSet.append(node("legend", "Hosts"), node("p", "Required for lease and operate. The key can lease devices and run operations on these hosts only.", "field-note"));
     const registry = array(fleet?.hosts);
     const missing = strings(item.requested_hosts).filter((hostId) => !registry.some((host) => host.id === hostId));
-    if (missing.length) hostSet.append(node("p", `Requested but not in the host registry, so they cannot be granted: ${missing.join(", ")}.`, "row-attention"));
+    if (missing.length) {
+      if (isOperator()) {
+        const regBox = node("input");
+        regBox.type = "checkbox";
+        regBox.checked = Boolean(draft.registerAndroid);
+        regBox.dataset.focusKey = `approve:${id}:register-android`;
+        regBox.addEventListener("change", () => {
+          draft.registerAndroid = regBox.checked;
+          missing.forEach((hostId) => {
+            if (regBox.checked) draft.hosts.add(hostId);
+            else draft.hosts.delete(hostId);
+          });
+          check();
+        });
+        hostSet.append(group("label", "check-label", regBox,
+          node("span", `Register new Android host${missing.length === 1 ? "" : "s"} in the host registry on approval: ${missing.join(", ")}`)));
+      } else {
+        hostSet.append(node("p", `Requested but not in the host registry, so they cannot be granted: ${missing.join(", ")}.`, "row-attention"));
+      }
+    }
     if (!registry.length) hostSet.append(empty("The host list has not loaded yet."));
     else {
       const choices = node("ul", undefined, "host-choice-list");
@@ -3411,7 +3440,14 @@
   async function approveRequest(item, draft) {
     if (access.busy) return;
     const payload = { scope: draft.scope, expires_in_days: Number(draft.days) };
-    if (draft.scope !== "read") payload.hosts = array(fleet?.hosts).map((host) => host.id).filter((hostId) => draft.hosts.has(hostId));
+    if (draft.scope !== "read") {
+      const knownSelected = array(fleet?.hosts).map((host) => host.id).filter((hostId) => draft.hosts.has(hostId));
+      const newSelected = draft.registerAndroid
+        ? strings(item.requested_hosts).filter((hostId) => !knownSelected.includes(hostId) && draft.hosts.has(hostId))
+        : [];
+      payload.hosts = [...knownSelected, ...newSelected];
+      if (newSelected.length) payload.register_android = true;
+    }
     if (draft.label.trim()) payload.label = draft.label.trim();
     access.busy = `approve:${item.id}`;
     error(accessUi.error, "");
@@ -3430,6 +3466,7 @@
       access.busy = null;
       renderAccess(true);
       await loadAccess();
+      if (approved && payload.register_android) await loadFleet();
       if (approved) byId("requests-title").focus();
       else focusKey(accessUi.requests, `approve:${item.id}:submit`);
     }

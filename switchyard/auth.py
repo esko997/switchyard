@@ -119,10 +119,11 @@ def _text(value, name, limit):
 class Auth:
     """Shared by every listener of one state directory; the store is created on first use."""
 
-    def __init__(self, state_dir, *, clock=time.time, registry_hosts=None):
+    def __init__(self, state_dir, *, clock=time.time, registry_hosts=None, register_android_host=None):
         self.state_dir = Path(state_dir)
         self.clock = clock
         self.registry_hosts = registry_hosts or (lambda: [])
+        self.register_android_host = register_android_host
         self._store = None
         self._store_lock = threading.Lock()
         self._logins = threading.BoundedSemaphore(MAX_CONCURRENT_LOGINS)
@@ -307,10 +308,12 @@ class Auth:
         return {"pending": [view for view in views if view["status"] == "pending"],
                 "recent": [view for view in views if view["status"] != "pending"][:50]}
 
-    def approve(self, request_id, identity, *, scope=None, hosts=None, expires_in_days=None, label=None):
+    def approve(self, request_id, identity, *, scope=None, hosts=None, expires_in_days=None, label=None, register_android=False):
         """`local` may approve `read` only; scope may narrow, never widen; lease/operate need registry hosts."""
         if not isinstance(request_id, str) or not REQUEST_ID.fullmatch(request_id):
             raise AuthError(404, "Unknown access request")
+        if type(register_android) is not bool:
+            raise ValueError("register_android must be a boolean")
         record = self.store.enrollment(request_id)
         if record is None:
             raise AuthError(404, "Unknown access request")
@@ -323,6 +326,8 @@ class Auth:
             raise ValueError(f"Cannot grant {granted}: the client asked for {record['scope']}")
         if granted in HOST_SCOPES and identity.kind != "operator":
             raise AuthError(403, f"Approving {granted} access needs the operator: sign in")
+        if register_android and identity.kind != "operator":
+            raise AuthError(403, "Registering new Android hosts needs the operator: sign in")
         if identity.kind not in {"operator", "local"}:
             raise AuthError(403, "Only the operator or the control host's desk may approve access")
         if granted == "read":
@@ -331,9 +336,16 @@ class Auth:
             hosts = []
         else:
             hosts = list(record.get("hosts") or []) if hosts is None else hosts
-            registry = set(self.registry_hosts())
             if not isinstance(hosts, list) or not hosts or len(set(hosts)) != len(hosts) or any(
-                    not isinstance(host, str) or host not in registry for host in hosts):
+                    not isinstance(host, str) or not HOST_ID.fullmatch(host) for host in hosts):
+                raise ValueError(f"{granted} needs a non-empty list of valid host IDs")
+            registry = set(self.registry_hosts())
+            missing = [host for host in hosts if host not in registry]
+            if missing and register_android and self.register_android_host is not None:
+                for host in missing:
+                    self.register_android_host(host, name=record.get("name"))
+                registry = set(self.registry_hosts())
+            if any(host not in registry for host in hosts):
                 raise ValueError(f"{granted} needs a non-empty list of registry host IDs")
             hosts = sorted(hosts)
         days = DEFAULT_KEY_DAYS if expires_in_days is None else expires_in_days
@@ -395,6 +407,8 @@ def register_cli(commands):
     approve.add_argument("--hosts", help="Comma-separated registry host IDs (lease/operate)")
     approve.add_argument("--days", type=int)
     approve.add_argument("--label")
+    approve.add_argument("--register-android", action="store_true",
+                         help="Operator only: register missing requested host IDs as declared Android companion hosts")
     deny = sub.add_parser("deny", help="Operator only: deny a request")
     deny.add_argument("request_id")
     revoke = sub.add_parser("revoke", help="Operator only: revoke a key")
@@ -463,7 +477,11 @@ def handle_cli(args, service, *, agent_check=None, password_reader=read_new_pass
         raise ValueError("Unknown tls command")
     if args.command != "auth":
         return None
-    auth = Auth(state_dir_of(service), registry_hosts=registry_hosts_of(service))
+    auth = Auth(
+        state_dir_of(service),
+        registry_hosts=registry_hosts_of(service),
+        register_android_host=getattr(service, "ensure_android_host", None),
+    )
     command = args.auth_command
     if command == "status":
         return auth.status()
@@ -481,7 +499,8 @@ def handle_cli(args, service, *, agent_check=None, password_reader=read_new_pass
         hosts = None if args.hosts is None else [host.strip() for host in args.hosts.split(",") if host.strip()]
         try:
             return auth.approve(args.request_id, identity, scope=args.scope, hosts=hosts,
-                                expires_in_days=args.days, label=args.label)
+                                expires_in_days=args.days, label=args.label,
+                                register_android=bool(getattr(args, "register_android", False)))
         except AuthError as error:
             raise ValueError(str(error)) from None
     operator = operator_identity(agent_check=agent_check)
