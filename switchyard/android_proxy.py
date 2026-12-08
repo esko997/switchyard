@@ -17,9 +17,9 @@ from pathlib import Path
 import select
 import signal
 import socket
+import struct
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 from typing import Any, Callable
@@ -506,52 +506,239 @@ class ScopedAdbProxy:
         return False
 
 
-def _start_ssh_unix_forward(
-    host_id: str,
-    target: str,
-    *,
-    port: int = 22,
-    known_hosts: str | None = None,
-    unix_sock_path: Path,
-) -> subprocess.Popen:
-    cmd = [
-        "ssh", "-T", "-N",
-        "-o", "BatchMode=yes",
-        "-o", "StrictHostKeyChecking=yes",
-        "-o", "ConnectTimeout=8",
-        "-o", "ConnectionAttempts=1",
-        "-o", "ExitOnForwardFailure=yes",
-        "-o", "ForwardAgent=no",
-        "-o", "ForwardX11=no",
-        "-o", "PermitLocalCommand=no",
-        "-o", "ProxyCommand=none",
-        "-o", "ProxyJump=none",
-        "-o", "ControlMaster=no",
-        "-o", "ControlPath=none",
-        "-o", "ServerAliveInterval=15",
-        "-o", "ServerAliveCountMax=3",
-        "-L", f"{unix_sock_path}:127.0.0.1:5037",
-    ]
-    if known_hosts:
-        cmd += [
-            "-o", "UserKnownHostsFile=" + known_hosts,
-            "-o", "GlobalKnownHostsFile=/dev/null",
-            "-o", "HostKeyAlias=switchyard-" + host_id,
+_MUX_HDR = struct.Struct(">IBI")
+_MUX_OPEN = 1
+_MUX_DATA = 2
+_MUX_CLOSE = 3
+
+# Tiny stdlib multiplexer streamed over pinned `ssh -T` (with ClearAllForwardings=yes)
+# so the scoped ADB proxy works even when the bridge host sets `AllowTcpForwarding no`.
+_REMOTE_ADB_MUX_SCRIPT = r"""
+import socket, struct, sys, threading
+HDR = struct.Struct(">IBI")
+r = sys.stdin.buffer
+w = sys.stdout.buffer
+wlock = threading.Lock()
+conns = {}
+clock = threading.Lock()
+def send(cid, op, data=b""):
+    with wlock:
+        w.write(HDR.pack(cid, op, len(data)))
+        if data:
+            w.write(data)
+        w.flush()
+def rx_exact(n):
+    buf = bytearray()
+    while len(buf) < n:
+        c = r.read(n - len(buf))
+        if not c:
+            raise EOFError
+        buf.extend(c)
+    return bytes(buf)
+def pump(cid, s):
+    try:
+        while True:
+            d = s.recv(65536)
+            if not d:
+                break
+            send(cid, 2, d)
+    except OSError:
+        pass
+    finally:
+        with clock:
+            conns.pop(cid, None)
+        try: s.close()
+        except OSError: pass
+        try: send(cid, 3)
+        except OSError: pass
+try:
+    while True:
+        cid, op, ln = HDR.unpack(rx_exact(9))
+        data = rx_exact(ln) if ln else b""
+        if op == 1:
+            try:
+                s = socket.create_connection(("127.0.0.1", 5037), timeout=10.0)
+                s.settimeout(None)
+                with clock:
+                    conns[cid] = s
+                threading.Thread(target=pump, args=(cid, s), daemon=True).start()
+            except OSError:
+                send(cid, 3)
+        elif op == 2:
+            with clock:
+                s = conns.get(cid)
+            if s is not None:
+                try: s.sendall(data)
+                except OSError:
+                    with clock: conns.pop(cid, None)
+                    try: s.close()
+                    except OSError: pass
+                    send(cid, 3)
+        elif op == 3:
+            with clock:
+                s = conns.pop(cid, None)
+            if s is not None:
+                try: s.shutdown(socket.SHUT_RDWR)
+                except OSError: pass
+                try: s.close()
+                except OSError: pass
+except (EOFError, OSError):
+    pass
+""".strip()
+
+
+class _SshStdioAdbMux:
+    """Multiplexes local sockets to a bridge host's `127.0.0.1:5037` over one pinned `ssh -T`."""
+
+    def __init__(self, host_id: str, target: str, *, port: int = 22, known_hosts: str | None = None):
+        cmd = [
+            "ssh", "-T",
+            "-o", "BatchMode=yes",
+            "-o", "StrictHostKeyChecking=yes",
+            "-o", "ConnectTimeout=8",
+            "-o", "ConnectionAttempts=1",
+            "-o", "ClearAllForwardings=yes",
+            "-o", "ForwardAgent=no",
+            "-o", "ForwardX11=no",
+            "-o", "PermitLocalCommand=no",
+            "-o", "ProxyCommand=none",
+            "-o", "ProxyJump=none",
+            "-o", "ControlMaster=no",
+            "-o", "ControlPath=none",
+            "-o", "ServerAliveInterval=15",
+            "-o", "ServerAliveCountMax=3",
         ]
-    if port != 22:
-        cmd += ["-p", str(port)]
-    cmd += ["--", target]
-    proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-    deadline = time.monotonic() + 10.0
-    while time.monotonic() < deadline:
-        if proc.poll() is not None:
-            err = (proc.stderr.read() if proc.stderr else b"").decode("utf-8", errors="replace").strip()
-            raise RuntimeError(f"SSH ADB tunnel failed (exit {proc.returncode}): {err}")
-        if unix_sock_path.exists():
-            return proc
-        time.sleep(0.05)
-    proc.terminate()
-    raise RuntimeError("Timed out waiting for SSH ADB forward socket")
+        if known_hosts:
+            cmd += [
+                "-o", "UserKnownHostsFile=" + known_hosts,
+                "-o", "GlobalKnownHostsFile=/dev/null",
+                "-o", "HostKeyAlias=switchyard-" + host_id,
+            ]
+        if port != 22:
+            cmd += ["-p", str(port)]
+        loader = (
+            "python3 -I -c "
+            "'import sys; n=int(sys.stdin.buffer.readline()); "
+            "exec(compile(sys.stdin.buffer.read(n), \"adb_mux.py\", \"exec\"), {})'"
+        )
+        cmd += ["--", target, loader]
+        self._proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        assert self._proc.stdin is not None and self._proc.stdout is not None
+        src = _REMOTE_ADB_MUX_SCRIPT.encode("utf-8")
+        self._proc.stdin.write(f"{len(src)}\n".encode("ascii") + src)
+        self._proc.stdin.flush()
+
+        self._wlock = threading.Lock()
+        self._clock = threading.Lock()
+        self._conns: dict[int, socket.socket] = {}
+        self._next_id = 1
+        self._closed = threading.Event()
+        self._reader = threading.Thread(target=self._read_loop, daemon=True)
+        self._reader.start()
+
+    def is_alive(self) -> bool:
+        return not self._closed.is_set() and self._proc.poll() is None
+
+    def _send_frame(self, cid: int, op: int, data: bytes = b"") -> None:
+        assert self._proc.stdin is not None
+        with self._wlock:
+            self._proc.stdin.write(_MUX_HDR.pack(cid, op, len(data)))
+            if data:
+                self._proc.stdin.write(data)
+            self._proc.stdin.flush()
+
+    def _rx_exact(self, n: int) -> bytes:
+        assert self._proc.stdout is not None
+        buf = bytearray()
+        while len(buf) < n:
+            chunk = self._proc.stdout.read(n - len(buf))
+            if not chunk:
+                raise EOFError("SSH ADB mux stream closed")
+            buf.extend(chunk)
+        return bytes(buf)
+
+    def _read_loop(self) -> None:
+        try:
+            while not self._closed.is_set():
+                cid, op, ln = _MUX_HDR.unpack(self._rx_exact(9))
+                data = self._rx_exact(ln) if ln else b""
+                if op == _MUX_DATA:
+                    with self._clock:
+                        sock = self._conns.get(cid)
+                    if sock is not None:
+                        try:
+                            sock.sendall(data)
+                        except OSError:
+                            self._drop_conn(cid, notify_remote=True)
+                elif op == _MUX_CLOSE:
+                    self._drop_conn(cid, notify_remote=False)
+        except (EOFError, OSError):
+            pass
+        finally:
+            self._closed.set()
+            with self._clock:
+                all_socks = list(self._conns.values())
+                self._conns.clear()
+            for s in all_socks:
+                try:
+                    s.close()
+                except OSError:
+                    pass
+
+    def _drop_conn(self, cid: int, *, notify_remote: bool) -> None:
+        with self._clock:
+            sock = self._conns.pop(cid, None)
+        if sock is not None:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                sock.close()
+            except OSError:
+                pass
+        if notify_remote and not self._closed.is_set():
+            try:
+                self._send_frame(cid, _MUX_CLOSE)
+            except OSError:
+                pass
+
+    def _pump_local(self, cid: int, peer: socket.socket) -> None:
+        try:
+            while not self._closed.is_set():
+                data = peer.recv(65536)
+                if not data:
+                    break
+                self._send_frame(cid, _MUX_DATA, data)
+        except OSError:
+            pass
+        finally:
+            self._drop_conn(cid, notify_remote=True)
+
+    def connect(self) -> socket.socket:
+        if not self.is_alive():
+            raise RuntimeError("SSH ADB multiplexer is not running")
+        client_sock, peer_sock = socket.socketpair()
+        with self._clock:
+            cid = self._next_id
+            self._next_id += 1
+            self._conns[cid] = peer_sock
+        self._send_frame(cid, _MUX_OPEN)
+        threading.Thread(target=self._pump_local, args=(cid, peer_sock), daemon=True).start()
+        return client_sock
+
+    def close(self) -> None:
+        self._closed.set()
+        try:
+            if self._proc.stdin:
+                self._proc.stdin.close()
+        except OSError:
+            pass
+        self._proc.terminate()
+        try:
+            self._proc.wait(timeout=3.0)
+        except subprocess.TimeoutExpired:
+            self._proc.kill()
 
 
 def run_leased_proxy(
@@ -600,8 +787,7 @@ def run_leased_proxy(
         )
         tid = matched_t.get("transport_id")
 
-        ssh_proc: subprocess.Popen | None = None
-        tmp_dir: tempfile.TemporaryDirectory | None = None
+        ssh_mux: _SshStdioAdbMux | None = None
         stop_event = threading.Event()
 
         # Renew lease in background if owned by us
@@ -626,24 +812,9 @@ def run_leased_proxy(
                     return socket.create_connection(("127.0.0.1", 5037), timeout=10.0)
                 remote_bridge = False
             else:
-                tmp_dir = tempfile.TemporaryDirectory(prefix="sy-adb-proxy-")
-                os.chmod(tmp_dir.name, 0o700)
-                unix_sock = Path(tmp_dir.name) / "upstream.sock"
                 ssh_target, ssh_port, known_hosts = fleet_manager._ssh_target_for_bridge(bridge["host_id"])
-                ssh_proc = _start_ssh_unix_forward(
-                    bridge["host_id"],
-                    ssh_target,
-                    port=ssh_port,
-                    known_hosts=known_hosts,
-                    unix_sock_path=unix_sock,
-                )
-
-                def connect_upstream() -> socket.socket:
-                    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-                    s.settimeout(10.0)
-                    s.connect(str(unix_sock))
-                    return s
-
+                ssh_mux = _SshStdioAdbMux(bridge["host_id"], ssh_target, port=ssh_port, known_hosts=known_hosts)
+                connect_upstream = ssh_mux.connect
                 remote_bridge = True
 
             proxy = ScopedAdbProxy(
@@ -659,7 +830,7 @@ def run_leased_proxy(
             try:
                 sock_env = f"tcp:127.0.0.1:{proxy.port}"
                 print(f"Scoped Switchyard ADB proxy ready for {dev['name']} ({device_id} / {verified_serial})", file=out)
-                print(f"  Bridge host:  {bridge['host_id']} ({'local' if not remote_bridge else 'pinned SSH unix forward'})", file=out)
+                print(f"  Bridge host:  {bridge['host_id']} ({'local' if not remote_bridge else 'pinned SSH stdio mux'})", file=out)
                 print(f"  ADB socket:   {sock_env}", file=out)
                 print(f"  scrcpy cmd:   ADB_SERVER_SOCKET={sock_env} scrcpy --tunnel-forward", file=out)
                 print(f"  adb cmd:      ADB_SERVER_SOCKET={sock_env} adb devices", file=out)
@@ -672,7 +843,7 @@ def run_leased_proxy(
                 prev_sigterm = signal.signal(signal.SIGTERM, _on_signal)
                 try:
                     while not stop_event.is_set():
-                        if ssh_proc is not None and ssh_proc.poll() is not None:
+                        if ssh_mux is not None and not ssh_mux.is_alive():
                             print("Upstream SSH tunnel exited; stopping proxy.", file=sys.stderr)
                             break
                         stop_event.wait(0.5)
@@ -683,12 +854,6 @@ def run_leased_proxy(
                 proxy.close()
         finally:
             stop_event.set()
-            if ssh_proc is not None:
-                ssh_proc.terminate()
-                try:
-                    ssh_proc.wait(timeout=3.0)
-                except subprocess.TimeoutExpired:
-                    ssh_proc.kill()
-            if tmp_dir is not None:
-                tmp_dir.cleanup()
+            if ssh_mux is not None:
+                ssh_mux.close()
     return 0
