@@ -19,13 +19,32 @@ def serve_stack(args):
         if value is not None:
             command.extend((flag, value))
     jobs = {"loopback desk": ["web", "--port", str(args.port)]}
-    if args.lan_host:
-        lan = ["web", "--lan", "--host", args.lan_host, "--port", str(args.lan_port)]
+    lan_host = getattr(args, "lan_host", None)
+    tailscale_host = getattr(args, "tailscale_host", None)
+    names = list(getattr(args, "name", None) or [])
+    if lan_host or tailscale_host:
+        # Ensure one shared server certificate covers every bound HTTPS listener before spawning children,
+        # avoiding concurrent renewal races and keeping one consistent leaf fingerprint across LAN and Tailscale.
+        from .core import state_root
+        from .tls import TLSStore
+        wanted = [item for item in (lan_host, tailscale_host, *names) if item]
+        TLSStore(state_root(args.state_dir)).ensure_server(wanted)
+    if lan_host:
+        lan = ["web", "--lan", "--host", lan_host, "--port", str(args.lan_port)]
         if args.allowed_clients:
             lan.extend(("--allowed-clients", args.allowed_clients))
-        for name in args.name:
+        for name in names:
             lan.extend(("--name", name))
         jobs["HTTPS desk"] = lan
+    if tailscale_host:
+        ts_port = getattr(args, "tailscale_port", 8712)
+        ts = ["web", "--lan", "--host", tailscale_host, "--port", str(ts_port)]
+        ts_allowed = getattr(args, "tailscale_allowed_clients", None)
+        if ts_allowed:
+            ts.extend(("--allowed-clients", ts_allowed))
+        for name in names:
+            ts.extend(("--name", name))
+        jobs["Tailscale HTTPS desk"] = ts
     if args.collectors:
         jobs["monitor"] = ["monitor"]
     children = {}

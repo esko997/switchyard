@@ -132,6 +132,9 @@ def main():
     stack.add_argument("--lan-host", help="Private literal address for the optional HTTPS desk")
     stack.add_argument("--lan-port", type=int, default=8712)
     stack.add_argument("--allowed-clients", help="Private client CIDR for the HTTPS desk")
+    stack.add_argument("--tailscale-host", help="Optional Tailscale CGNAT (100.64.0.0/10) or private address for a second authenticated HTTPS desk")
+    stack.add_argument("--tailscale-port", type=int, default=8712)
+    stack.add_argument("--tailscale-allowed-clients", help="Client CIDR for the Tailscale HTTPS desk (default: 100.64.0.0/10)")
     stack.add_argument("--name", action="append", default=[], metavar="DNS_OR_IP",
                        help="Additional HTTPS certificate name (repeatable)")
     auth.register_cli(commands)

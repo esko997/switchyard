@@ -1596,7 +1596,17 @@ def default_state_dir() -> Path:
     return Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "switchyard"
 
 
-def _private_lan(address: Any, allowed_clients: str | None):
+TAILSCALE_CGNAT = ipaddress.IPv4Network("100.64.0.0/10")
+
+
+def _private_lan(address: Any, allowed_clients: str | None, *, allow_tailscale: bool = False):
+    # Authenticated HTTPS listeners may also bind an RFC 6598 Tailscale CGNAT address (100.64.0.0/10).
+    if allow_tailscale and isinstance(address, ipaddress.IPv4Address) and address in TAILSCALE_CGNAT:
+        network = (ipaddress.ip_network(allowed_clients, strict=True) if allowed_clients is not None
+                   else TAILSCALE_CGNAT)
+        if not isinstance(network, ipaddress.IPv4Network) or address not in network or not network.subnet_of(TAILSCALE_CGNAT):
+            raise ValueError("Tailscale HTTPS listeners must bind an address in 100.64.0.0/10 with allowed clients inside 100.64.0.0/10")
+        return network
     # A narrow, portable default: one ordinary LAN subnet around the exact
     # bind address, never every private network.
     network = (ipaddress.ip_network(allowed_clients, strict=True) if allowed_clients is not None
@@ -1651,7 +1661,7 @@ def create_server(
         raise ValueError("Choose either the HTTPS LAN listener or the read-only LAN view")
     network = None
     if lan or lan_read_only:
-        network = _private_lan(address, allowed_clients)
+        network = _private_lan(address, allowed_clients, allow_tailscale=lan)
     elif not address.is_loopback:
         raise ValueError("full-control web listener must bind to loopback; use --lan (HTTPS) for other machines")
     if names and not lan:
