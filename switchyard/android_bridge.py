@@ -14,6 +14,7 @@ import os
 from pathlib import Path
 import re
 import shlex
+import struct
 import subprocess
 import sys
 import tempfile
@@ -25,6 +26,25 @@ MDNS_INSTANCE_RE = re.compile(r"^adb-([A-Za-z0-9._-]+)-[A-Za-z0-9_-]+(?:\s*\(\d+
 PAIR_ADDR_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}:[0-9]{1,5}$")
 PAIR_CODE_RE = re.compile(r"^[0-9]{6}$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+PHYSICAL_DISPLAY_RE = re.compile(r"^[0-9]{1,32}$")
+DISPLAY_LINE_RE = re.compile(r'Display id (\d+):\s+DisplayInfo\{"([^"]*)"')
+DISPLAY_REAL_RE = re.compile(r'\breal\s+(\d+)\s*x\s*(\d+)')
+DISPLAY_ROT_RE = re.compile(r'\brotation\s+(\d+)')
+DISPLAY_STATE_RE = re.compile(r'\bstate\s+([A-Z_]+)')
+DISPLAY_UID_RE = re.compile(r'\buniqueId\s+"local:(\d+)"')
+SF_DISPLAY_RE = re.compile(r'^Display\s+(\d+)\s+\(HWC display\s+(\d+)\)')
+ALLOWED_KEYEVENTS = frozenset({
+    "HOME", "BACK", "APP_SWITCH", "WAKEUP", "SLEEP", "POWER",
+    "VOLUME_UP", "VOLUME_DOWN", "VOLUME_MUTE",
+    "ENTER", "DEL", "FORWARD_DEL", "TAB", "ESCAPE", "SPACE",
+    "DPAD_UP", "DPAD_DOWN", "DPAD_LEFT", "DPAD_RIGHT", "DPAD_CENTER",
+    "MEDIA_PLAY_PAUSE", "MENU", "SEARCH", "PAGE_UP", "PAGE_DOWN",
+})
+PROTECTED_DELETE_PATHS = frozenset({
+    "/", "/sdcard", "/storage", "/storage/emulated", "/storage/emulated/0",
+    "/storage/self", "/storage/self/primary", "/system", "/data", "/vendor",
+    "/proc", "/dev", "/sys", "/etc", "/mnt",
+})
 
 DEFAULT_ADB_REL = "Android/Sdk/platform-tools/adb"
 MAX_APK_BYTES = 512 * 1024 * 1024
@@ -262,8 +282,9 @@ class AdbRunner:
             ]
             for svc in candidates:
                 endpoint = svc["endpoint"]
-                rc, _, _ = self.run(["connect", endpoint], timeout=6.0)
-                if rc == 0:
+                rc, out, _ = self.run(["connect", endpoint], timeout=6.0)
+                out_lower = out.decode("utf-8", errors="replace").lower()
+                if rc == 0 and ("connected to" in out_lower or "already connected" in out_lower):
                     refreshed = [d for d in self.list_devices() if d["state"] == "device"]
                     for item in refreshed:
                         if item["target"] == endpoint or item.get("inferred_serial") == expected_serial:
@@ -624,30 +645,333 @@ def op_delete_remote(runner: AdbRunner, req: dict[str, Any]) -> tuple[dict[str, 
     }, b""
 
 
+def _png_dimensions(data: bytes) -> tuple[int | None, int | None]:
+    if len(data) >= 24 and data.startswith(b"\x89PNG\r\n\x1a\n") and data[12:16] == b"IHDR":
+        w, h = struct.unpack(">II", data[16:24])
+        return int(w), int(h)
+    return None, None
+
+
+def parse_displays_output(cmd_display_text: str, sf_text: str = "") -> list[dict[str, Any]]:
+    """Parse `cmd display get-displays` and optional `dumpsys SurfaceFlinger --display-id`."""
+    sf_ids: list[str] = []
+    for line in sf_text.splitlines():
+        m = SF_DISPLAY_RE.match(line.strip())
+        if m:
+            sf_ids.append(m.group(1))
+    displays: list[dict[str, Any]] = []
+    for line in cmd_display_text.splitlines():
+        m = DISPLAY_LINE_RE.search(line)
+        if not m:
+            continue
+        logical_id = int(m.group(1))
+        name = m.group(2) or f"Display {logical_id}"
+        rm = DISPLAY_REAL_RE.search(line)
+        rotm = DISPLAY_ROT_RE.search(line)
+        stm = DISPLAY_STATE_RE.search(line)
+        uidm = DISPLAY_UID_RE.search(line)
+        phys = uidm.group(1) if uidm else (sf_ids[len(displays)] if len(displays) < len(sf_ids) else None)
+        displays.append({
+            "display_id": logical_id,
+            "physical_id": phys,
+            "name": name,
+            "width": int(rm.group(1)) if rm else None,
+            "height": int(rm.group(2)) if rm else None,
+            "rotation": int(rotm.group(1)) if rotm else None,
+            "state": stm.group(1) if stm else None,
+        })
+    if not displays and sf_ids:
+        for idx, phys in enumerate(sf_ids):
+            displays.append({
+                "display_id": idx,
+                "physical_id": phys,
+                "name": "Built-in Screen" if idx == 0 else f"Display {idx}",
+                "width": None,
+                "height": None,
+                "rotation": None,
+                "state": None,
+            })
+    return displays
+
+
+def _query_displays(runner: AdbRunner, transport: dict[str, Any], *, timeout: float = 10.0) -> list[dict[str, Any]]:
+    rc1, out1, _ = runner.run([*_target_args(transport), "shell", "cmd display get-displays"], timeout=timeout)
+    cmd_text = out1.decode("utf-8", errors="replace") if rc1 == 0 else ""
+    rc2, out2, _ = runner.run([*_target_args(transport), "shell", "dumpsys SurfaceFlinger --display-id"], timeout=timeout)
+    sf_text = out2.decode("utf-8", errors="replace") if rc2 == 0 else ""
+    displays = parse_displays_output(cmd_text, sf_text)
+    if not displays:
+        rc3, out3, _ = runner.run([*_target_args(transport), "shell", "wm size"], timeout=timeout)
+        w = h = None
+        if rc3 == 0:
+            m = re.search(r"(\d+)\s*x\s*(\d+)", out3.decode("utf-8", errors="replace"))
+            if m:
+                w, h = int(m.group(1)), int(m.group(2))
+        displays = [{
+            "display_id": 0,
+            "physical_id": None,
+            "name": "Primary Screen",
+            "width": w,
+            "height": h,
+            "rotation": None,
+            "state": None,
+        }]
+    return displays
+
+
+def op_displays(runner: AdbRunner, req: dict[str, Any]) -> tuple[dict[str, Any], bytes]:
+    serial = str(req.get("serial") or "")
+    allow_wireless = bool(req.get("allow_wireless", True))
+    transport = runner.resolve_transport(serial, allow_wireless=allow_wireless)
+    displays = _query_displays(runner, transport)
+    return {
+        "ok": True,
+        "serial": transport["verified_serial"],
+        "transport": transport["target"],
+        "transport_kind": transport["kind"],
+        "displays": displays,
+    }, b""
+
+
 def op_screenshot(runner: AdbRunner, req: dict[str, Any]) -> tuple[dict[str, Any], bytes]:
     serial = str(req.get("serial") or "")
     allow_wireless = bool(req.get("allow_wireless", True))
     timeout = float(req.get("timeout", 30.0))
+    display_id = req.get("display_id")
+    physical_id = req.get("physical_id")
+    if physical_id is not None:
+        if not isinstance(physical_id, str) or not PHYSICAL_DISPLAY_RE.fullmatch(physical_id):
+            raise BridgeError("physical_id must be a numeric display identifier", code="invalid_argument")
+    if display_id is not None:
+        if type(display_id) is not int or not 0 <= display_id <= 64:
+            raise BridgeError("display_id must be an integer 0-64", code="invalid_argument")
 
     transport = runner.resolve_transport(serial, allow_wireless=allow_wireless)
+    screencap_args = ["exec-out", "screencap"]
+    resolved_phys = physical_id
+    if resolved_phys is None and display_id is not None and display_id != 0:
+        for d in _query_displays(runner, transport, timeout=8.0):
+            if d["display_id"] == display_id and d.get("physical_id"):
+                resolved_phys = d["physical_id"]
+                break
+    if resolved_phys:
+        screencap_args += ["-d", resolved_phys]
+    elif display_id is not None and display_id != 0:
+        screencap_args += ["-d", str(display_id)]
+    screencap_args.append("-p")
+
     t0 = time.monotonic()
-    rc, out, err = runner.run([*_target_args(transport), "exec-out", "screencap", "-p"], timeout=timeout)
+    rc, out, err = runner.run([*_target_args(transport), *screencap_args], timeout=timeout)
     elapsed = round(time.monotonic() - t0, 3)
     if rc != 0 or not out.startswith(b"\x89PNG\r\n\x1a\n"):
         raise BridgeError(
             f"screencap failed: {err.decode('utf-8', errors='replace').strip() or 'invalid PNG output'}",
             code="screenshot_failed",
         )
+    width, height = _png_dimensions(out)
     return {
         "ok": True,
         "serial": transport["verified_serial"],
         "transport": transport["target"],
         "transport_kind": transport["kind"],
         "content_type": "image/png",
+        "width": width,
+        "height": height,
+        "display_id": display_id if display_id is not None else 0,
+        "physical_id": resolved_phys,
         "sha256": hashlib.sha256(out).hexdigest(),
         "size_bytes": len(out),
         "elapsed_seconds": elapsed,
     }, out
+
+
+def _escape_input_text(value: str) -> str:
+    # Android `input text` interprets `%s` as space and passes through shell quoting.
+    return value.replace(" ", "%s")
+
+
+def op_input(runner: AdbRunner, req: dict[str, Any]) -> tuple[dict[str, Any], bytes]:
+    """Execute one structured, safe Android input action (tap, swipe, keyevent, text)."""
+    serial = str(req.get("serial") or "")
+    allow_wireless = bool(req.get("allow_wireless", True))
+    action = str(req.get("action") or "").strip().lower()
+    display_id = req.get("display_id")
+    if display_id is not None and (type(display_id) is not int or not 0 <= display_id <= 64):
+        raise BridgeError("display_id must be an integer 0-64", code="invalid_argument")
+
+    d_args = ["-d", str(display_id)] if (display_id is not None and display_id != 0) else []
+    if action == "tap":
+        x, y = req.get("x"), req.get("y")
+        if type(x) is not int or type(y) is not int or not (0 <= x <= 16384 and 0 <= y <= 16384):
+            raise BridgeError("tap requires integer x, y in 0..16384", code="invalid_argument")
+        argv = ["input", *d_args, "tap", str(x), str(y)]
+    elif action == "swipe":
+        coords = [req.get(k) for k in ("x1", "y1", "x2", "y2")]
+        duration_ms = req.get("duration_ms", 250)
+        if any(type(v) is not int or not 0 <= v <= 16384 for v in coords):
+            raise BridgeError("swipe requires integer x1, y1, x2, y2 in 0..16384", code="invalid_argument")
+        if type(duration_ms) is not int or not 50 <= duration_ms <= 5000:
+            raise BridgeError("duration_ms must be an integer 50..5000", code="invalid_argument")
+        argv = ["input", *d_args, "swipe", *(str(v) for v in coords), str(duration_ms)]
+    elif action == "keyevent":
+        raw_key = str(req.get("keycode") or "").strip().upper()
+        if raw_key.startswith("KEYCODE_"):
+            raw_key = raw_key[len("KEYCODE_"):]
+        if raw_key not in ALLOWED_KEYEVENTS:
+            raise BridgeError(f"Unsupported keyevent: {raw_key!r}", code="invalid_argument")
+        argv = ["input", *d_args, "keyevent", f"KEYCODE_{raw_key}"]
+    elif action == "text":
+        text = req.get("text")
+        if not isinstance(text, str) or not 1 <= len(text) <= 256:
+            raise BridgeError("text must be 1..256 characters", code="invalid_argument")
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in text):
+            raise BridgeError("text must not contain control characters", code="invalid_argument")
+        argv = ["input", *d_args, "text", _escape_input_text(text)]
+    else:
+        raise BridgeError("action must be tap, swipe, keyevent, or text", code="invalid_argument")
+
+    transport = runner.resolve_transport(serial, allow_wireless=allow_wireless)
+    shell_cmd = " ".join(shlex.quote(arg) for arg in argv)
+    t0 = time.monotonic()
+    rc, out, err = runner.run([*_target_args(transport), "shell", shell_cmd], timeout=15.0)
+    elapsed = round(time.monotonic() - t0, 3)
+    if rc != 0:
+        raise BridgeError(
+            f"input {action} failed: {err.decode('utf-8', errors='replace').strip() or out.decode('utf-8', errors='replace').strip()}",
+            code="input_failed",
+        )
+    return {
+        "ok": True,
+        "action": action,
+        "display_id": display_id if display_id is not None else 0,
+        "serial": transport["verified_serial"],
+        "transport": transport["target"],
+        "transport_kind": transport["kind"],
+        "elapsed_seconds": elapsed,
+    }, b""
+
+
+def op_ls(runner: AdbRunner, req: dict[str, Any]) -> tuple[dict[str, Any], bytes]:
+    """List one remote directory safely with entry kind, size, mtime, and permissions."""
+    serial = str(req.get("serial") or "")
+    allow_wireless = bool(req.get("allow_wireless", True))
+    remote_path = _validate_remote_path(req.get("remote_path") or "/sdcard")
+    max_entries = int(req.get("max_entries", 500))
+    if not 1 <= max_entries <= 2000:
+        raise BridgeError("max_entries must be 1..2000", code="invalid_argument")
+
+    transport = runner.resolve_transport(serial, allow_wireless=allow_wireless)
+    q = shlex.quote(remote_path)
+    script = (
+        f"p={q}; "
+        "if [ ! -e \"$p\" ] && [ ! -L \"$p\" ]; then printf 'MISSING\\n'; exit 0; fi; "
+        "if [ ! -d \"$p\" ]; then printf 'NOTDIR\\n'; exit 0; fi; "
+        "real=$(cd \"$p\" 2>/dev/null && pwd -P || printf '%s' \"$p\"); "
+        "printf 'REAL\\t%s\\n' \"$real\"; "
+        "for f in \"$p\"/* \"$p\"/.[!.]* \"$p\"/..?*; do "
+        "[ -e \"$f\" ] || [ -L \"$f\" ] || continue; "
+        "name=\"${f##*/}\"; "
+        "if [ -d \"$f\" ]; then kind=dir; else kind=file; fi; "
+        "sz=$(stat -L -c '%s' \"$f\" 2>/dev/null || printf '0'); "
+        "mt=$(stat -L -c '%Y' \"$f\" 2>/dev/null || printf '0'); "
+        "perm=$(stat -c '%A' \"$f\" 2>/dev/null || printf ''); "
+        "printf 'ENTRY\\t%s\\t%s\\t%s\\t%s\\t%s\\n' \"$kind\" \"$sz\" \"$mt\" \"$perm\" \"$name\"; "
+        "done"
+    )
+    rc, out, err = runner.run([*_target_args(transport), "shell", script], timeout=25.0)
+    if rc != 0:
+        raise BridgeError(
+            f"ls failed: {err.decode('utf-8', errors='replace').strip() or f'exit {rc}'}",
+            code="ls_failed",
+        )
+    resolved_path = remote_path
+    entries: list[dict[str, Any]] = []
+    truncated = False
+    base = remote_path.rstrip("/")
+    for line in out.decode("utf-8", errors="replace").splitlines():
+        if line == "MISSING":
+            raise BridgeError(f"Path not found on device: {remote_path}", code="not_found")
+        if line == "NOTDIR":
+            raise BridgeError(f"Path is not a directory: {remote_path}", code="not_a_directory")
+        parts = line.split("\t", 5)
+        if parts[0] == "REAL" and len(parts) >= 2:
+            resolved_path = parts[1]
+        elif parts[0] == "ENTRY" and len(parts) == 6:
+            if len(entries) >= max_entries:
+                truncated = True
+                break
+            _, kind, sz, mt, perm, name = parts
+            if not name or name in {".", ".."}:
+                continue
+            entries.append({
+                "name": name,
+                "path": f"{base}/{name}" if base else f"/{name}",
+                "is_dir": kind == "dir",
+                "size_bytes": int(sz) if sz.isdigit() else 0,
+                "mtime": int(mt) if mt.isdigit() else 0,
+                "permissions": perm,
+            })
+    entries.sort(key=lambda e: (not e["is_dir"], e["name"].lower()))
+    return {
+        "ok": True,
+        "serial": transport["verified_serial"],
+        "transport": transport["target"],
+        "transport_kind": transport["kind"],
+        "path": remote_path,
+        "resolved_path": resolved_path,
+        "entries": entries,
+        "truncated": truncated,
+    }, b""
+
+
+def op_file_op(runner: AdbRunner, req: dict[str, Any]) -> tuple[dict[str, Any], bytes]:
+    """Perform one bounded remote file/folder action: mkdir, copy, move, delete."""
+    serial = str(req.get("serial") or "")
+    allow_wireless = bool(req.get("allow_wireless", True))
+    action = str(req.get("action") or "").strip().lower()
+    transport = runner.resolve_transport(serial, allow_wireless=allow_wireless)
+
+    if action == "mkdir":
+        path = _validate_remote_path(req.get("remote_path"))
+        cmd = f"mkdir -p -- {shlex.quote(path)}"
+        detail = {"path": path}
+    elif action in {"copy", "move"}:
+        src = _validate_remote_path(req.get("src_path"))
+        dst = _validate_remote_path(req.get("dst_path"))
+        if src == dst:
+            raise BridgeError("Source and destination paths must differ", code="invalid_argument")
+        if src.rstrip("/") in PROTECTED_DELETE_PATHS and action == "move":
+            raise BridgeError(f"Refusing to move protected path {src}", code="protected_path")
+        dst_parent = os.path.dirname(dst)
+        prep = f"mkdir -p -- {shlex.quote(dst_parent)} && " if (dst_parent and dst_parent != "/") else ""
+        op_cmd = f"cp -r -- {shlex.quote(src)} {shlex.quote(dst)}" if action == "copy" else f"mv -- {shlex.quote(src)} {shlex.quote(dst)}"
+        cmd = prep + op_cmd
+        detail = {"src_path": src, "dst_path": dst}
+    elif action == "delete":
+        path = _validate_remote_path(req.get("remote_path"))
+        norm = path.rstrip("/") or "/"
+        if norm in PROTECTED_DELETE_PATHS:
+            raise BridgeError(f"Refusing to delete protected root path {path}", code="protected_path")
+        recursive = bool(req.get("recursive", False))
+        cmd = (f"rm -rf -- {shlex.quote(path)}" if recursive else f"rm -f -- {shlex.quote(path)}")
+        detail = {"path": path, "recursive": recursive}
+    else:
+        raise BridgeError("action must be mkdir, copy, move, or delete", code="invalid_argument")
+
+    rc, out, err = runner.run([*_target_args(transport), "shell", cmd], timeout=45.0)
+    if rc != 0:
+        raise BridgeError(
+            f"{action} failed: {err.decode('utf-8', errors='replace').strip() or out.decode('utf-8', errors='replace').strip() or f'exit {rc}'}",
+            code="file_op_failed",
+        )
+    return {
+        "ok": True,
+        "action": action,
+        "serial": transport["verified_serial"],
+        "transport": transport["target"],
+        "transport_kind": transport["kind"],
+        **detail,
+    }, b""
 
 
 def op_observe(runner: AdbRunner, req: dict[str, Any]) -> tuple[dict[str, Any], bytes]:
@@ -697,6 +1021,14 @@ def dispatch(req: dict[str, Any], *, stdin_stream=None, runner: AdbRunner | None
         return op_delete_remote(runner, req)
     if op == "screenshot":
         return op_screenshot(runner, req)
+    if op == "displays":
+        return op_displays(runner, req)
+    if op == "input":
+        return op_input(runner, req)
+    if op == "ls":
+        return op_ls(runner, req)
+    if op == "file_op":
+        return op_file_op(runner, req)
     if op == "observe":
         return op_observe(runner, req)
     raise BridgeError(f"Unknown bridge operation: {op!r}", code="unknown_op")

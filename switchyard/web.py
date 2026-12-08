@@ -41,6 +41,8 @@ from .leases import LeaseBusy
 
 MAX_BODY_BYTES = 100 * 1024  # Includes JSON escaping for a 16 KiB script.
 MAX_SMALL_BODY_BYTES = 4096  # Login, enrollment and access decisions.
+MAX_ANDROID_UPLOAD_BYTES = 64 * 1024 * 1024  # Remote file uploads from Web Desk.
+MAX_ANDROID_APK_UPLOAD_BYTES = 256 * 1024 * 1024  # Direct APK install / Deploy Inbox staging.
 DESK_CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; "
             "connect-src 'self'; img-src 'self'; frame-src 'self'; base-uri 'none'; "
             "frame-ancestors 'none'; form-action 'none'")
@@ -84,6 +86,8 @@ class Route:
     hosts: str | None = None
     body_limit: int = MAX_BODY_BYTES
     empty_body: bool = False  # POST without a body is accepted as {}.
+    query: bool = False  # Match against URL path without `?query` when True.
+    raw_body: bool = False  # Accept raw binary body (octet-stream / apk) instead of JSON.
 
     @property
     def exact(self):
@@ -185,18 +189,34 @@ ROUTES = (
     Route("POST", "/api/compute/claim", "desk", "_r_compute_claim"),
     Route("POST", "/api/compute/queue/{id}/cancel", "desk", "_r_compute_cancel",
           body_limit=MAX_SMALL_BODY_BYTES, empty_body=True),
-    # Opt-in unified Android USB & Wireless ADB hub + Companion Node inbox/telemetry.
-    Route("GET", "/api/android/devices", "read", "_r_android_devices"),
+    # Opt-in unified Android USB & Wireless ADB hub + Companion Node inbox/telemetry + Web Desk workbench.
+    Route("GET", "/api/android/devices", "read", "_r_android_devices", query=True),
     Route("POST", "/api/android/pair", "operator", "_r_android_pair", body_limit=MAX_SMALL_BODY_BYTES),
     Route("POST", "/api/android/devices/{id}/shell", "operate", "_r_android_shell", body_limit=MAX_SMALL_BODY_BYTES),
     Route("POST", "/api/android/devices/{id}/screenshot", "operate", "_r_android_screenshot",
           body_limit=MAX_SMALL_BODY_BYTES, empty_body=True),
+    Route("POST", "/api/android/devices/{id}/lease", "desk", "_r_android_lease", body_limit=MAX_SMALL_BODY_BYTES),
+    Route("GET", "/api/android/devices/{id}/displays", "desk", "_r_android_displays", query=True),
+    Route("GET", "/api/android/devices/{id}/frame", "desk", "_r_android_frame", query=True),
+    Route("POST", "/api/android/devices/{id}/input", "desk", "_r_android_input", body_limit=MAX_SMALL_BODY_BYTES),
+    Route("GET", "/api/android/devices/{id}/files", "desk", "_r_android_files", query=True),
+    Route("GET", "/api/android/devices/{id}/files/download", "desk", "_r_android_file_download", query=True),
+    Route("POST", "/api/android/devices/{id}/files/upload", "desk", "_r_android_file_upload",
+          body_limit=MAX_ANDROID_UPLOAD_BYTES, query=True, raw_body=True),
+    Route("POST", "/api/android/devices/{id}/files/op", "desk", "_r_android_file_op", body_limit=MAX_SMALL_BODY_BYTES),
+    Route("POST", "/api/android/devices/{id}/install", "desk", "_r_android_install",
+          body_limit=MAX_ANDROID_APK_UPLOAD_BYTES, query=True, raw_body=True),
     Route("GET", "/api/android/nodes", "read", "_r_android_nodes"),
     Route("GET", "/api/android/nodes/{id}/inbox", "read", "_r_android_node_inbox"),
     Route("POST", "/api/android/nodes/{id}/heartbeat", "android_node", "_r_android_node_heartbeat",
           body_limit=32768),
     Route("POST", "/api/android/nodes/{id}/inbox/{id}/ack", "android_node", "_r_android_node_ack",
           body_limit=MAX_SMALL_BODY_BYTES),
+    Route("GET", "/api/android/apks", "read", "_r_android_apks", query=True),
+    Route("POST", "/api/android/apks/stage", "desk", "_r_android_apk_stage",
+          body_limit=MAX_ANDROID_APK_UPLOAD_BYTES, query=True, raw_body=True),
+    Route("POST", "/api/android/apks/{id}/delete", "desk", "_r_android_apk_delete",
+          body_limit=MAX_SMALL_BODY_BYTES, empty_body=True),
     Route("GET", "/api/android/apks/{id}/download", "read", "_r_android_apk_download"),
     Route("GET", "/api/android/file-jobs/{id}/payload", "android_node", "_r_android_file_job_payload"),
     Route("POST", "/api/android/nodes/{id}/file-jobs/{id}/result", "android_node", "_r_android_file_job_result",
@@ -207,7 +227,11 @@ _COMPILED = [(route, route.pattern()) for route in ROUTES]
 
 def match_route(method: str, path: str):
     """(route, captured groups) for method+path; `None, 405` for a known path with another method; `None, 404`."""
-    candidates = [(route, regex.fullmatch(path)) for route, regex in _COMPILED]
+    base_path = path.partition("?")[0]
+    candidates = [
+        (route, regex.fullmatch(base_path if route.query else path))
+        for route, regex in _COMPILED
+    ]
     candidates = [(route, found) for route, found in candidates if found]
     if any(route.exact for route, _ in candidates):
         candidates = [(route, found) for route, found in candidates if route.exact]
@@ -517,7 +541,7 @@ class _Handler(BaseHTTPRequestHandler):
             return False
         matched_route, _ = match_route(self.command, self.path)
         max_body = max(MAX_BODY_BYTES, matched_route.body_limit) if matched_route is not None else MAX_BODY_BYTES
-        if lengths and (len(lengths[0]) > 8 or int(lengths[0]) > max_body):
+        if lengths and (len(lengths[0]) > 10 or int(lengths[0]) > max_body):
             self.send_error(413, "request body too large")
             return False
         self.body_length = int(lengths[0]) if lengths else 0
@@ -701,9 +725,28 @@ class _Handler(BaseHTTPRequestHandler):
         else:
             raise AuthError(403, "Unknown route authority")
 
-    def _read_body(self, route: Route) -> dict[str, Any] | None:
+    def _read_body(self, route: Route) -> dict[str, Any] | bytes | None:
         if self.body_length > route.body_limit:
             raise AuthError(413, "Request body too large")
+        if route.raw_body:
+            content_types = self.headers.get_all("Content-Type", [])
+            parts = [part.strip().lower() for part in content_types[0].split(";")] if len(content_types) == 1 else []
+            if not parts or parts[0] not in {"application/octet-stream", "application/vnd.android.package-archive"}:
+                self.send_error(415)
+                return None
+            if self.body_length <= 0:
+                raise AuthError(400, "Upload body must not be empty")
+            self._allow_deadline(OPERATION_TIMEOUT_SECONDS)
+            self.connection.settimeout(60.0)
+            chunks: list[bytes] = []
+            remaining = self.body_length
+            while remaining > 0:
+                chunk = self.rfile.read(min(262144, remaining))
+                if not chunk:
+                    raise ValueError("incomplete body")
+                chunks.append(chunk)
+                remaining -= len(chunk)
+            return b"".join(chunks)
         if self.body_length == 0 and route.empty_body:
             return {}
         content_types = self.headers.get_all("Content-Type", [])
@@ -1039,15 +1082,18 @@ class _Handler(BaseHTTPRequestHandler):
     def _r_android_screenshot(self, groups: tuple, data: dict[str, Any]) -> None:
         from .android_bridge import BridgeError
         from .android_fleet import AndroidLeaseError
-        allowed = {"publish_artifact", "project", "slug", "title", "lease_id", "wait_seconds", "scope"}
+        allowed = {"publish_artifact", "project", "slug", "title", "display_id", "physical_id", "lease_id", "wait_seconds", "scope"}
         if not set(data) <= allowed:
             raise AuthError(400, "Unsupported android screenshot fields")
         manager = self.server.service.android()
         if manager is None:
             raise AuthError(404, "No Android hub is configured")
+        self._allow_deadline(60.0)
         try:
             meta, _ = manager.screenshot(
                 groups[0],
+                display_id=data.get("display_id"),
+                physical_id=data.get("physical_id"),
                 publish_artifact=bool(data.get("publish_artifact", True)),
                 project=data.get("project"),
                 slug=data.get("slug"),
@@ -1064,6 +1110,337 @@ class _Handler(BaseHTTPRequestHandler):
         except (ValueError, BridgeError) as error:
             raise AuthError(400, str(error)) from None
         self._json(200, meta)
+
+    def _r_android_lease(self, groups: tuple, data: dict[str, Any]) -> None:
+        device_id = groups[0]
+        if not set(data) <= {"action", "lease_id", "ttl_seconds", "scope"}:
+            raise AuthError(400, "Only action, lease_id, ttl_seconds, and scope are accepted")
+        action = str(data.get("action") or "").strip().lower()
+        leases = self.server.service.agent_leases()
+        try:
+            if action == "hold":
+                ttl = int(data.get("ttl_seconds", 180))
+                if not 60 <= ttl <= 900:
+                    raise AuthError(400, "ttl_seconds must be 60-900")
+                scope = str(data.get("scope") or f"Web Desk Android workbench on {device_id}")[:200]
+                held = leases.hold(
+                    device_id,
+                    owner=self.identity.actor or "desk-operator",
+                    scope=scope,
+                    ttl=ttl,
+                    detached=True,
+                    strict=False,
+                )
+                self._json(200, held)
+                return
+            if action == "renew":
+                lid = data.get("lease_id")
+                if not _valid_id(lid):
+                    raise AuthError(400, "lease_id is required")
+                ttl = int(data.get("ttl_seconds", 180))
+                if not 60 <= ttl <= 900:
+                    raise AuthError(400, "ttl_seconds must be 60-900")
+                self._json(200, leases.renew(lid, ttl=ttl))
+                return
+            if action == "release":
+                lid = data.get("lease_id")
+                if not _valid_id(lid):
+                    raise AuthError(400, "lease_id is required")
+                self._json(200, leases.release(lid))
+                return
+        except LeaseBusy as error:
+            raise AuthError(409, str(error)) from None
+        except (ValueError, KeyError) as error:
+            raise AuthError(400, str(error)) from None
+        raise AuthError(400, "action must be hold, renew, or release")
+
+    def _r_android_displays(self, groups: tuple, data: None) -> None:
+        from urllib.parse import parse_qs, urlsplit
+        from .android_bridge import BridgeError
+        from .android_fleet import AndroidLeaseError
+        qs = parse_qs(urlsplit(self.path).query)
+        lease_id = (qs.get("lease_id") or [None])[0]
+        manager = self.server.service.android()
+        if manager is None:
+            raise AuthError(404, "No Android hub is configured")
+        self._allow_observation()
+        try:
+            result = manager.displays(groups[0], lease_id=lease_id, owner=self.identity.actor)
+        except LeaseBusy as error:
+            raise AuthError(409, str(error)) from None
+        except AndroidLeaseError as error:
+            raise AuthError(403, str(error)) from None
+        except (ValueError, BridgeError) as error:
+            raise AuthError(400, str(error)) from None
+        self._json(200, result)
+
+    def _r_android_frame(self, groups: tuple, data: None) -> None:
+        from urllib.parse import parse_qs, urlsplit
+        from .android_bridge import BridgeError
+        from .android_fleet import AndroidLeaseError
+        qs = parse_qs(urlsplit(self.path).query)
+        lease_id = (qs.get("lease_id") or [None])[0]
+        raw_disp = (qs.get("display") or [None])[0]
+        physical_id = (qs.get("physical_id") or [None])[0]
+        display_id = None
+        if raw_disp is not None:
+            if not raw_disp.isdigit():
+                raise AuthError(400, "display must be a non-negative integer")
+            display_id = int(raw_disp)
+        manager = self.server.service.android()
+        if manager is None:
+            raise AuthError(404, "No Android hub is configured")
+        self._allow_deadline(45.0)
+        try:
+            meta, png = manager.screenshot(
+                groups[0],
+                display_id=display_id,
+                physical_id=physical_id,
+                publish_artifact=False,
+                lease_id=lease_id,
+                owner=self.identity.actor,
+                scope=f"Web Desk live screen frame on {groups[0]}",
+            )
+        except LeaseBusy as error:
+            raise AuthError(409, str(error)) from None
+        except AndroidLeaseError as error:
+            raise AuthError(403, str(error)) from None
+        except (ValueError, BridgeError) as error:
+            raise AuthError(400, str(error)) from None
+        headers = [
+            ("X-Display-Id", str(meta.get("display_id", 0))),
+            ("X-Elapsed-Seconds", str(meta.get("elapsed_seconds", ""))),
+        ]
+        if meta.get("width"):
+            headers.append(("X-Screen-Width", str(meta["width"])))
+        if meta.get("height"):
+            headers.append(("X-Screen-Height", str(meta["height"])))
+        self._send(200, png, "image/png", headers)
+
+    def _r_android_input(self, groups: tuple, data: dict[str, Any]) -> None:
+        from .android_bridge import BridgeError
+        from .android_fleet import AndroidLeaseError
+        allowed = {"action", "x", "y", "x1", "y1", "x2", "y2", "duration_ms", "keycode", "text", "display_id", "lease_id"}
+        if not set(data) <= allowed or "action" not in data:
+            raise AuthError(400, "Unsupported android input fields")
+        manager = self.server.service.android()
+        if manager is None:
+            raise AuthError(404, "No Android hub is configured")
+        self._allow_observation()
+        try:
+            result = manager.input(
+                groups[0],
+                str(data["action"]),
+                x=data.get("x"),
+                y=data.get("y"),
+                x1=data.get("x1"),
+                y1=data.get("y1"),
+                x2=data.get("x2"),
+                y2=data.get("y2"),
+                duration_ms=data.get("duration_ms", 250),
+                keycode=data.get("keycode"),
+                text=data.get("text"),
+                display_id=data.get("display_id"),
+                lease_id=data.get("lease_id"),
+                owner=self.identity.actor,
+            )
+        except LeaseBusy as error:
+            raise AuthError(409, str(error)) from None
+        except AndroidLeaseError as error:
+            raise AuthError(403, str(error)) from None
+        except (ValueError, BridgeError) as error:
+            raise AuthError(400, str(error)) from None
+        self._json(200, result)
+
+    def _r_android_files(self, groups: tuple, data: None) -> None:
+        from urllib.parse import parse_qs, urlsplit
+        from .android_bridge import BridgeError
+        from .android_fleet import AndroidLeaseError
+        qs = parse_qs(urlsplit(self.path).query)
+        remote_path = (qs.get("path") or ["/sdcard"])[0]
+        lease_id = (qs.get("lease_id") or [None])[0]
+        manager = self.server.service.android()
+        if manager is None:
+            raise AuthError(404, "No Android hub is configured")
+        self._allow_deadline(45.0)
+        try:
+            result = manager.ls(groups[0], remote_path, lease_id=lease_id, owner=self.identity.actor)
+        except LeaseBusy as error:
+            raise AuthError(409, str(error)) from None
+        except AndroidLeaseError as error:
+            raise AuthError(403, str(error)) from None
+        except (ValueError, BridgeError) as error:
+            raise AuthError(400, str(error)) from None
+        self._json(200, result)
+
+    def _r_android_file_download(self, groups: tuple, data: None) -> None:
+        from urllib.parse import parse_qs, urlsplit
+        from .android_bridge import BridgeError
+        from .android_fleet import AndroidLeaseError
+        qs = parse_qs(urlsplit(self.path).query)
+        remote_path = (qs.get("path") or [""])[0]
+        lease_id = (qs.get("lease_id") or [None])[0]
+        if not remote_path:
+            raise AuthError(400, "path query parameter is required")
+        manager = self.server.service.android()
+        if manager is None:
+            raise AuthError(404, "No Android hub is configured")
+        self._allow_deadline(OPERATION_TIMEOUT_SECONDS)
+        try:
+            meta, raw = manager.pull(
+                groups[0],
+                remote_path,
+                max_bytes=MAX_ANDROID_UPLOAD_BYTES,
+                lease_id=lease_id,
+                owner=self.identity.actor,
+            )
+        except LeaseBusy as error:
+            raise AuthError(409, str(error)) from None
+        except AndroidLeaseError as error:
+            raise AuthError(403, str(error)) from None
+        except (ValueError, BridgeError) as error:
+            raise AuthError(400, str(error)) from None
+        base = os.path.basename(remote_path.rstrip("/")) or "download.bin"
+        safe = re.sub(r"[^A-Za-z0-9._-]", "_", base)
+        headers = [
+            ("Content-Disposition", f'attachment; filename="{safe}"'),
+            ("X-Content-SHA256", meta.get("sha256") or ""),
+        ]
+        self._send(200, raw, "application/octet-stream", headers)
+
+    def _r_android_file_upload(self, groups: tuple, data: bytes) -> None:
+        from urllib.parse import parse_qs, urlsplit
+        from .android_bridge import BridgeError
+        from .android_fleet import AndroidLeaseError
+        qs = parse_qs(urlsplit(self.path).query)
+        remote_path = (qs.get("path") or [""])[0]
+        backup = (qs.get("backup") or ["0"])[0] in {"1", "true", "yes"}
+        lease_id = (qs.get("lease_id") or [None])[0]
+        if not remote_path:
+            raise AuthError(400, "path query parameter is required")
+        manager = self.server.service.android()
+        if manager is None:
+            raise AuthError(404, "No Android hub is configured")
+        self._allow_deadline(OPERATION_TIMEOUT_SECONDS)
+        try:
+            result = manager.push(
+                groups[0],
+                data,
+                remote_path,
+                backup=backup,
+                lease_id=lease_id,
+                owner=self.identity.actor,
+            )
+        except LeaseBusy as error:
+            raise AuthError(409, str(error)) from None
+        except AndroidLeaseError as error:
+            raise AuthError(403, str(error)) from None
+        except (ValueError, BridgeError) as error:
+            raise AuthError(400, str(error)) from None
+        self._json(200, result)
+
+    def _r_android_file_op(self, groups: tuple, data: dict[str, Any]) -> None:
+        from .android_bridge import BridgeError
+        from .android_fleet import AndroidLeaseError
+        allowed = {"action", "remote_path", "src_path", "dst_path", "recursive", "lease_id"}
+        if not set(data) <= allowed or "action" not in data:
+            raise AuthError(400, "Unsupported file operation fields")
+        manager = self.server.service.android()
+        if manager is None:
+            raise AuthError(404, "No Android hub is configured")
+        self._allow_deadline(60.0)
+        try:
+            result = manager.file_op(
+                groups[0],
+                str(data["action"]),
+                remote_path=data.get("remote_path"),
+                src_path=data.get("src_path"),
+                dst_path=data.get("dst_path"),
+                recursive=bool(data.get("recursive", False)),
+                lease_id=data.get("lease_id"),
+                owner=self.identity.actor,
+            )
+        except LeaseBusy as error:
+            raise AuthError(409, str(error)) from None
+        except AndroidLeaseError as error:
+            raise AuthError(403, str(error)) from None
+        except (ValueError, BridgeError) as error:
+            raise AuthError(400, str(error)) from None
+        self._json(200, result)
+
+    def _r_android_install(self, groups: tuple, data: bytes) -> None:
+        from urllib.parse import parse_qs, urlsplit
+        from .android_bridge import BridgeError
+        from .android_fleet import AndroidLeaseError
+        qs = parse_qs(urlsplit(self.path).query)
+        replace = (qs.get("replace") or ["1"])[0] in {"1", "true", "yes"}
+        grant = (qs.get("grant") or ["0"])[0] in {"1", "true", "yes"}
+        downgrade = (qs.get("downgrade") or ["0"])[0] in {"1", "true", "yes"}
+        lease_id = (qs.get("lease_id") or [None])[0]
+        manager = self.server.service.android()
+        if manager is None:
+            raise AuthError(404, "No Android hub is configured")
+        self._allow_deadline(OPERATION_TIMEOUT_SECONDS)
+        try:
+            result = manager.install(
+                groups[0],
+                data,
+                replace=replace,
+                grant=grant,
+                downgrade=downgrade,
+                lease_id=lease_id,
+                owner=self.identity.actor,
+            )
+        except LeaseBusy as error:
+            raise AuthError(409, str(error)) from None
+        except AndroidLeaseError as error:
+            raise AuthError(403, str(error)) from None
+        except (ValueError, BridgeError) as error:
+            raise AuthError(400, str(error)) from None
+        self._json(200, result)
+
+    def _r_android_apks(self, groups: tuple, data: None) -> None:
+        from urllib.parse import parse_qs, urlsplit
+        qs = parse_qs(urlsplit(self.path).query)
+        device_id = (qs.get("device") or [None])[0]
+        self._json(200, self.server.service.android_nodes().list_apks(device_id=device_id))
+
+    def _r_android_apk_stage(self, groups: tuple, data: bytes) -> None:
+        from urllib.parse import parse_qs, urlsplit
+        qs = parse_qs(urlsplit(self.path).query)
+        filename = (qs.get("filename") or ["app.apk"])[0].strip() or "app.apk"
+        raw_targets = (qs.get("targets") or ["*"])[0]
+        targets = [t.strip() for t in raw_targets.split(",") if t.strip()]
+        label = (qs.get("label") or [None])[0]
+        version_name = (qs.get("version") or [None])[0]
+        package_name = (qs.get("package") or [None])[0]
+        notes = (qs.get("notes") or [None])[0]
+        try:
+            result = self.server.service.android_nodes().stage_apk(
+                data,
+                filename=filename,
+                target_devices=targets,
+                label=label,
+                package_name=package_name,
+                version_name=version_name,
+                notes=notes,
+                origin_host="web-desk",
+            )
+        except ValueError as error:
+            raise AuthError(400, str(error)) from None
+        self._json(201, result)
+
+    def _r_android_apk_delete(self, groups: tuple, data: dict[str, Any]) -> None:
+        if data:
+            raise AuthError(400, "delete takes no arguments")
+        try:
+            result = self.server.service.android_nodes().delete_apk(groups[0])
+        except KeyError:
+            self.send_error(404)
+            return
+        except ValueError as error:
+            raise AuthError(400, str(error)) from None
+        self._json(200, result)
 
     # ---- Android companion node telemetry, APK deploy inbox & file jobs ------------------------
 

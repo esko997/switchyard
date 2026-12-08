@@ -792,6 +792,8 @@ class AndroidFleetManager:
         self,
         device_id: str,
         *,
+        display_id: int | None = None,
+        physical_id: str | None = None,
         publish_artifact: bool = False,
         project: str | None = None,
         slug: str | None = None,
@@ -805,16 +807,17 @@ class AndroidFleetManager:
         bridge = self._resolve_bridge(dev["bridge_host"])
         desc = scope or f"android screenshot on {device_id}"
         with self._with_device_lease(device_id, lease_id=lease_id, owner=owner, scope=desc, wait_seconds=wait_seconds, ttl_seconds=90):
-            res, png = self._bridge_exec(
-                bridge,
-                {
-                    "op": "screenshot",
-                    "serial": dev["serial"],
-                    "allow_wireless": dev["allow_wireless"],
-                    "timeout": 30.0,
-                },
-                timeout=45.0,
-            )
+            req: dict[str, Any] = {
+                "op": "screenshot",
+                "serial": dev["serial"],
+                "allow_wireless": dev["allow_wireless"],
+                "timeout": 30.0,
+            }
+            if display_id is not None:
+                req["display_id"] = display_id
+            if physical_id is not None:
+                req["physical_id"] = physical_id
+            res, png = self._bridge_exec(bridge, req, timeout=45.0)
             result = {"device_id": device_id, "bridge_host": bridge["host_id"], **res}
             if publish_artifact:
                 art = self._service.artifacts().publish(
@@ -830,6 +833,135 @@ class AndroidFleetManager:
                 )
                 result["artifact"] = art
             return result, png
+
+    def displays(
+        self,
+        device_id: str,
+        *,
+        owner: str = "switchyard-android",
+        scope: str | None = None,
+        lease_id: str | None = None,
+        wait_seconds: int = 0,
+    ) -> dict[str, Any]:
+        dev = self._resolve_device(device_id)
+        bridge = self._resolve_bridge(dev["bridge_host"])
+        desc = scope or f"android displays on {device_id}"
+        with self._with_device_lease(device_id, lease_id=lease_id, owner=owner, scope=desc, wait_seconds=wait_seconds, ttl_seconds=60):
+            res, _ = self._bridge_exec(
+                bridge,
+                {
+                    "op": "displays",
+                    "serial": dev["serial"],
+                    "allow_wireless": dev["allow_wireless"],
+                },
+                timeout=25.0,
+            )
+            return {"device_id": device_id, "bridge_host": bridge["host_id"], **res}
+
+    def input(
+        self,
+        device_id: str,
+        action: str,
+        *,
+        x: int | None = None,
+        y: int | None = None,
+        x1: int | None = None,
+        y1: int | None = None,
+        x2: int | None = None,
+        y2: int | None = None,
+        duration_ms: int = 250,
+        keycode: str | None = None,
+        text: str | None = None,
+        display_id: int | None = None,
+        owner: str = "switchyard-android",
+        scope: str | None = None,
+        lease_id: str | None = None,
+        wait_seconds: int = 0,
+    ) -> dict[str, Any]:
+        dev = self._resolve_device(device_id)
+        bridge = self._resolve_bridge(dev["bridge_host"])
+        desc = scope or f"android input {action} on {device_id}"
+        req: dict[str, Any] = {
+            "op": "input",
+            "serial": dev["serial"],
+            "allow_wireless": dev["allow_wireless"],
+            "action": action,
+        }
+        if display_id is not None:
+            req["display_id"] = display_id
+        if action == "tap":
+            req.update({"x": x, "y": y})
+        elif action == "swipe":
+            req.update({"x1": x1, "y1": y1, "x2": x2, "y2": y2, "duration_ms": duration_ms})
+        elif action == "keyevent":
+            req["keycode"] = keycode
+        elif action == "text":
+            req["text"] = text
+        with self._with_device_lease(device_id, lease_id=lease_id, owner=owner, scope=desc, wait_seconds=wait_seconds, ttl_seconds=60):
+            res, _ = self._bridge_exec(bridge, req, timeout=25.0)
+            return {"device_id": device_id, "bridge_host": bridge["host_id"], **res}
+
+    def ls(
+        self,
+        device_id: str,
+        remote_path: str = "/sdcard",
+        *,
+        max_entries: int = 500,
+        owner: str = "switchyard-android",
+        scope: str | None = None,
+        lease_id: str | None = None,
+        wait_seconds: int = 0,
+    ) -> dict[str, Any]:
+        dev = self._resolve_device(device_id)
+        bridge = self._resolve_bridge(dev["bridge_host"])
+        desc = scope or f"android ls {remote_path} on {device_id}"
+        with self._with_device_lease(device_id, lease_id=lease_id, owner=owner, scope=desc, wait_seconds=wait_seconds, ttl_seconds=60):
+            res, _ = self._bridge_exec(
+                bridge,
+                {
+                    "op": "ls",
+                    "serial": dev["serial"],
+                    "allow_wireless": dev["allow_wireless"],
+                    "remote_path": remote_path,
+                    "max_entries": max_entries,
+                },
+                timeout=35.0,
+            )
+            return {"device_id": device_id, "bridge_host": bridge["host_id"], **res}
+
+    def file_op(
+        self,
+        device_id: str,
+        action: str,
+        *,
+        remote_path: str | None = None,
+        src_path: str | None = None,
+        dst_path: str | None = None,
+        recursive: bool = False,
+        owner: str = "switchyard-android",
+        scope: str | None = None,
+        lease_id: str | None = None,
+        wait_seconds: int = 0,
+    ) -> dict[str, Any]:
+        dev = self._resolve_device(device_id)
+        bridge = self._resolve_bridge(dev["bridge_host"])
+        desc = scope or f"android file {action} on {device_id}"
+        req: dict[str, Any] = {
+            "op": "file_op",
+            "serial": dev["serial"],
+            "allow_wireless": dev["allow_wireless"],
+            "action": action,
+            "recursive": recursive,
+        }
+        if remote_path is not None:
+            req["remote_path"] = remote_path
+        if src_path is not None:
+            req["src_path"] = src_path
+        if dst_path is not None:
+            req["dst_path"] = dst_path
+        with self._with_device_lease(device_id, lease_id=lease_id, owner=owner, scope=desc, wait_seconds=wait_seconds, ttl_seconds=90):
+            res, _ = self._bridge_exec(bridge, req, timeout=55.0)
+            return {"device_id": device_id, "bridge_host": bridge["host_id"], **res}
 
     def stat_remote(
         self,
@@ -980,12 +1112,28 @@ def register_cli(commands) -> None:
 
     shot_p = sub.add_parser("screenshot", help="Capture a PNG screenshot from a device under a Switchyard lease")
     shot_p.add_argument("device", help="Android device ID")
+    shot_p.add_argument("--display", type=int, default=None, help="Logical display ID (e.g. 0 or 4 on dual-screen handhelds)")
     shot_p.add_argument("--out", default=None, help="Save PNG to this local path (or '-' for raw stdout)")
     shot_p.add_argument("--publish-artifact", action="store_true", help="Publish screenshot directly into Switchyard Artifacts")
     shot_p.add_argument("--project", default=None, help="Artifact project slug (with --publish-artifact)")
     shot_p.add_argument("--slug", default=None, help="Artifact slug (with --publish-artifact)")
     shot_p.add_argument("--title", default=None, help="Artifact title (with --publish-artifact)")
     _add_lease_opts(shot_p)
+
+    disp_p = sub.add_parser("displays", help="List available displays (logical + physical IDs and resolutions)")
+    disp_p.add_argument("device", help="Android device ID")
+    _add_lease_opts(disp_p)
+
+    ls_p = sub.add_parser("ls", help="List files in a remote directory on an Android device")
+    ls_p.add_argument("device", help="Android device ID")
+    ls_p.add_argument("remote_path", nargs="?", default="/sdcard", help="Remote directory path (default /sdcard)")
+    _add_lease_opts(ls_p)
+
+    proxy_p = sub.add_parser("proxy", help="Run a scoped, leased loopback ADB proxy for 60 fps scrcpy or adb")
+    proxy_p.add_argument("device", help="Android device ID")
+    proxy_p.add_argument("--port", type=int, default=0, help="Local TCP port on 127.0.0.1 (default: ephemeral)")
+    proxy_p.add_argument("--ttl", type=int, default=300, help="Lease TTL in seconds (auto-renewed while running)")
+    _add_lease_opts(proxy_p)
 
     # Companion node management (works unplugged & over Tailscale)
     sub.add_parser("nodes", help="List enrolled Android companion nodes, staged APKs, and pending file jobs")
@@ -1118,6 +1266,7 @@ def run_cli(args, service, command_argv: list[str] | None = None) -> dict[str, A
     if cmd == "screenshot":
         meta, png = manager.screenshot(
             args.device,
+            display_id=args.display,
             publish_artifact=bool(args.publish_artifact),
             project=args.project,
             slug=args.slug,
@@ -1134,4 +1283,18 @@ def run_cli(args, service, command_argv: list[str] | None = None) -> dict[str, A
             dest.write_bytes(png)
             meta["saved_to"] = str(dest)
         return meta
+    if cmd == "displays":
+        return manager.displays(args.device, **lease_kw)
+    if cmd == "ls":
+        return manager.ls(args.device, args.remote_path, **lease_kw)
+    if cmd == "proxy":
+        from .android_proxy import run_leased_proxy
+        run_leased_proxy(
+            manager,
+            args.device,
+            port=int(args.port or 0),
+            ttl_seconds=max(60, min(int(args.ttl or 300), 1800)),
+            **lease_kw,
+        )
+        return None
     raise ValueError(f"Unknown android command: {cmd!r}")

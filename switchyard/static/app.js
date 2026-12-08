@@ -94,7 +94,7 @@
   let paseoDraft = null;
   let paseoReviewed = null;
   let paseoPending = false;
-  const tabs = ["workloads", "lan-urls", "hosts", "agents", "artifacts", "playbooks", "access", "migration", "receipts"];
+  const tabs = ["workloads", "lan-urls", "hosts", "android", "agents", "artifacts", "playbooks", "access", "migration", "receipts"];
   const opened = new Set();
   const hostErrors = new Map();
   const staleOwners = new WeakMap();
@@ -443,6 +443,7 @@
     else if (lan.data) renderLanUrls();
     if (currentTab === "artifacts" && !pubArt.data) loadPublishedArtifacts();
     else if (pubArt.data) renderPublishedArtifacts();
+    if (currentTab === "android" && !androidWb.data) loadAndroid();
     window.scrollTo(...scroll);
     if (currentPlan) ui.proposalStatus.textContent = `${proposalSummary} The cache has updated since; run it again to use the latest data.`;
   }
@@ -5438,8 +5439,733 @@
     }
   }
 
+  // --- Android hub & interactive workbench ---
+  const androidUi = {
+    tabCount: byId("android-tab-count"),
+    count: byId("android-count"),
+    refresh: byId("android-refresh"),
+    pairToggle: byId("android-pair-toggle"),
+    pairPanel: byId("android-pair-panel"),
+    pairClose: byId("android-pair-close"),
+    pairForm: byId("android-pair-form"),
+    pairAddress: byId("android-pair-address"),
+    pairCode: byId("android-pair-code"),
+    pairSubmit: byId("android-pair-submit"),
+    pairStatus: byId("android-pair-status"),
+    pairError: byId("android-pair-error"),
+    status: byId("android-status"),
+    error: byId("android-error"),
+    list: byId("android-devices-list"),
+    workbench: byId("android-workbench"),
+    wbTitle: byId("android-wb-title"),
+    wbMeta: byId("android-wb-meta"),
+    leaseToggle: byId("android-lease-toggle"),
+    wbClose: byId("android-wb-close"),
+    wbStatus: byId("android-wb-status"),
+    wbError: byId("android-wb-error"),
+    subtabScreen: byId("android-subtab-screen"),
+    subtabFiles: byId("android-subtab-files"),
+    subtabApk: byId("android-subtab-apk"),
+    viewScreen: byId("android-view-screen"),
+    viewFiles: byId("android-view-files"),
+    viewApk: byId("android-view-apk"),
+    screenUnavail: byId("android-screen-unavail"),
+    screenBody: byId("android-screen-body"),
+    displaySelect: byId("android-display-select"),
+    frameRefresh: byId("android-frame-refresh"),
+    frameAuto: byId("android-frame-auto"),
+    saveArtifact: byId("android-save-artifact"),
+    canvas: byId("android-screen-canvas"),
+    screenInfo: byId("android-screen-info"),
+    textForm: byId("android-text-form"),
+    textInput: byId("android-text-input"),
+    textSend: byId("android-text-send"),
+    scrcpyCmd: byId("android-scrcpy-cmd"),
+    scrcpyCopy: byId("android-scrcpy-copy"),
+    filesUnavail: byId("android-files-unavail"),
+    filesBody: byId("android-files-body"),
+    filesRoots: byId("android-files-roots"),
+    filesNav: byId("android-files-nav"),
+    filesPath: byId("android-files-path"),
+    filesUp: byId("android-files-up"),
+    filesReload: byId("android-files-reload"),
+    uploadForm: byId("android-upload-form"),
+    uploadFile: byId("android-upload-file"),
+    uploadBackup: byId("android-upload-backup"),
+    uploadSubmit: byId("android-upload-submit"),
+    mkdirForm: byId("android-mkdir-form"),
+    mkdirName: byId("android-mkdir-name"),
+    mkdirSubmit: byId("android-mkdir-submit"),
+    copyPanel: byId("android-copy-panel"),
+    copyClose: byId("android-copy-close"),
+    copyForm: byId("android-copy-form"),
+    copyMode: byId("android-copy-mode"),
+    copySrc: byId("android-copy-src"),
+    copyDst: byId("android-copy-dst"),
+    copySubmit: byId("android-copy-submit"),
+    filesList: byId("android-files-list"),
+    apkAdbNote: byId("android-apk-adb-note"),
+    apkInstallForm: byId("android-apk-install-form"),
+    apkInstallFile: byId("android-apk-install-file"),
+    apkReplace: byId("android-apk-replace"),
+    apkGrant: byId("android-apk-grant"),
+    apkDowngrade: byId("android-apk-downgrade"),
+    apkInstallSubmit: byId("android-apk-install-submit"),
+    apkStageForm: byId("android-apk-stage-form"),
+    apkStageFile: byId("android-apk-stage-file"),
+    apkStageTargets: byId("android-apk-stage-targets"),
+    apkStageLabel: byId("android-apk-stage-label"),
+    apkStageVersion: byId("android-apk-stage-version"),
+    apkStageNotes: byId("android-apk-stage-notes"),
+    apkStageSubmit: byId("android-apk-stage-submit"),
+    apksCount: byId("android-apks-count"),
+    apksList: byId("android-apks-list"),
+  };
+  const androidWb = {
+    data: null,
+    apks: null,
+    loading: false,
+    selectedId: null,
+    subtab: "screen",
+    leaseId: null,
+    leaseDeviceId: null,
+    leaseRenewTimer: null,
+    displays: [],
+    selectedDisplay: 0,
+    selectedPhysicalId: null,
+    screenWidth: 0,
+    screenHeight: 0,
+    frameBusy: false,
+    autoTimer: null,
+    pointerStart: null,
+    filesPath: "/sdcard",
+    filesData: null,
+    confirmDeletePath: null,
+    confirmDeleteApkId: null,
+  };
+
+  async function apiBinary(path, blob, contentType = "application/octet-stream", timeoutMs = 180000) {
+    const controller = new AbortController();
+    const timeout = window.setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const headers = { Accept: "application/json", "Content-Type": contentType };
+      if (typeof auth?.csrf_token === "string" && auth.csrf_token) headers["X-Switchyard-CSRF"] = auth.csrf_token;
+      const response = await fetch(path, { method: "POST", signal: controller.signal, cache: "no-store", headers, body: blob });
+      if ((response.status === 401 || (response.status === 403 && isOperator())) && !path.startsWith("/api/auth/")) recheckSession();
+      let data = {};
+      try { data = await response.json(); } catch (cause) { data = {}; }
+      if (!response.ok) {
+        const failure = new Error(text(data?.error, `Upload failed (HTTP ${response.status}).`));
+        failure.status = response.status;
+        throw failure;
+      }
+      return data;
+    } catch (cause) {
+      if (cause.name === "AbortError") throw new Error("Upload timed out.");
+      if (cause instanceof TypeError) throw new Error("Could not reach the API.");
+      throw cause;
+    } finally { window.clearTimeout(timeout); }
+  }
+
+  function androidDeviceById(id) {
+    return array(androidWb.data?.devices).find((item) => item.device_id === id) || null;
+  }
+  function androidHasAdb(dev) {
+    return Boolean(dev && dev.serial && dev.bridge_host);
+  }
+  function androidAdbOnline(dev) {
+    return androidHasAdb(dev) && ["usb", "wireless", "mdns-available"].includes(dev.transport_kind);
+  }
+  function androidLeaseQuery() {
+    if (androidWb.leaseId && androidWb.leaseDeviceId === androidWb.selectedId) {
+      return `lease_id=${encodeURIComponent(androidWb.leaseId)}`;
+    }
+    return "";
+  }
+  function androidActiveLeaseId() {
+    return (androidWb.leaseId && androidWb.leaseDeviceId === androidWb.selectedId) ? androidWb.leaseId : null;
+  }
+  function androidTransportLabel(dev) {
+    const map = {
+      usb: "USB ADB",
+      wireless: "Wireless ADB",
+      "mdns-available": "Wireless ADB (mDNS)",
+      "node-lan": "Companion (LAN)",
+      "node-tailscale": "Companion (Tailscale)",
+      "node-https": "Companion (HTTPS)",
+      "node-offline": "Companion offline",
+      offline: "Offline",
+    };
+    return map[dev.transport_kind] || text(dev.transport_kind, "Offline");
+  }
+  function updateAndroidLeaseUi() {
+    const held = Boolean(androidActiveLeaseId());
+    androidUi.leaseToggle.textContent = held
+      ? `Release lease (${androidWb.leaseId.slice(0, 8)})`
+      : "Hold device lease";
+    androidUi.leaseToggle.className = held ? "button primary control-only" : "button secondary control-only";
+  }
+  function stopAndroidAutoFrame() {
+    if (androidWb.autoTimer) {
+      window.clearTimeout(androidWb.autoTimer);
+      androidWb.autoTimer = null;
+    }
+    androidUi.frameAuto.checked = false;
+  }
+  function scheduleAndroidAutoFrame() {
+    if (androidWb.autoTimer) {
+      window.clearTimeout(androidWb.autoTimer);
+      androidWb.autoTimer = null;
+    }
+    if (!androidUi.frameAuto.checked || currentTab !== "android" || androidWb.subtab !== "screen" || !androidWb.selectedId || document.hidden) return;
+    androidWb.autoTimer = window.setTimeout(async () => {
+      androidWb.autoTimer = null;
+      await refreshAndroidFrame(true);
+      scheduleAndroidAutoFrame();
+    }, 1500);
+  }
+  function stopAndroidLeaseRenew() {
+    if (androidWb.leaseRenewTimer) {
+      window.clearInterval(androidWb.leaseRenewTimer);
+      androidWb.leaseRenewTimer = null;
+    }
+  }
+  async function releaseAndroidLease(keepalive = false) {
+    stopAndroidLeaseRenew();
+    const lid = androidWb.leaseId;
+    const did = androidWb.leaseDeviceId;
+    androidWb.leaseId = null;
+    androidWb.leaseDeviceId = null;
+    updateAndroidLeaseUi();
+    if (!lid || !did) return;
+    const url = `/api/android/devices/${encodeURIComponent(did)}/lease`;
+    const payload = JSON.stringify({ action: "release", lease_id: lid });
+    const headers = { "Content-Type": "application/json", Accept: "application/json" };
+    if (typeof auth?.csrf_token === "string" && auth.csrf_token) headers["X-Switchyard-CSRF"] = auth.csrf_token;
+    try {
+      await fetch(url, { method: "POST", headers, body: payload, keepalive, cache: "no-store" });
+    } catch (cause) { /* best-effort release on unload */ }
+  }
+  async function toggleAndroidLease() {
+    if (!androidWb.selectedId) return;
+    error(androidUi.wbError, "");
+    if (androidActiveLeaseId()) {
+      androidUi.wbStatus.textContent = "Releasing device lease…";
+      await releaseAndroidLease(false);
+      androidUi.wbStatus.textContent = "Device lease released.";
+      loadAndroid(false);
+      return;
+    }
+    androidUi.leaseToggle.disabled = true;
+    androidUi.wbStatus.textContent = "Acquiring device lease…";
+    try {
+      const held = await api(`/api/android/devices/${encodeURIComponent(androidWb.selectedId)}/lease`, {
+        action: "hold",
+        ttl_seconds: 180,
+        scope: `Web Desk Android workbench on ${androidWb.selectedId}`,
+      });
+      androidWb.leaseId = held.lease_id || held.id;
+      androidWb.leaseDeviceId = androidWb.selectedId;
+      stopAndroidLeaseRenew();
+      androidWb.leaseRenewTimer = window.setInterval(async () => {
+        if (!androidWb.leaseId || !androidWb.leaseDeviceId || pageClosed) return;
+        try {
+          await api(`/api/android/devices/${encodeURIComponent(androidWb.leaseDeviceId)}/lease`, {
+            action: "renew",
+            lease_id: androidWb.leaseId,
+            ttl_seconds: 180,
+          });
+        } catch (cause) {
+          stopAndroidLeaseRenew();
+          androidWb.leaseId = null;
+          androidWb.leaseDeviceId = null;
+          updateAndroidLeaseUi();
+        }
+      }, 60000);
+      updateAndroidLeaseUi();
+      androidUi.wbStatus.textContent = `Holding Switchyard lease ${androidWb.leaseId} (auto-renewed while open).`;
+      loadAndroid(false);
+    } catch (cause) {
+      error(androidUi.wbError, cause.message);
+      androidUi.wbStatus.textContent = "";
+    } finally {
+      androidUi.leaseToggle.disabled = false;
+    }
+  }
+
+  function renderAndroidRoster() {
+    const devices = array(androidWb.data?.devices);
+    const onlineCount = devices.filter((d) => d.online).length;
+    androidUi.count.textContent = devices.length ? `${onlineCount}/${devices.length} online` : "No devices";
+    androidUi.tabCount.textContent = devices.length ? String(devices.length) : "";
+    androidUi.tabCount.hidden = !devices.length;
+    if (!devices.length) {
+      androidUi.list.replaceChildren(empty(androidWb.data?.configured === false
+        ? "No Android hub is configured on this Switchyard instance."
+        : "No Android devices registered yet."));
+      return;
+    }
+    androidUi.list.replaceChildren(...devices.map((dev) => {
+      const isSelected = androidWb.selectedId === dev.device_id;
+      const lamp = node("span", "", `lamp ${dev.online ? "lamp-run" : "lamp-halt"}`);
+      lamp.setAttribute("aria-hidden", "true");
+      const pill = node("span", androidTransportLabel(dev), `android-pill${dev.online ? " is-online" : ""}`);
+      const head = group("div", "android-card-head",
+        group("div", "android-card-title", lamp, node("span", text(dev.name, dev.device_id))),
+        pill,
+      );
+      const bits = [];
+      if (dev.model) bits.push(dev.model);
+      if (dev.android_release) bits.push(`Android ${dev.android_release}`);
+      if (dev.battery && number(dev.battery.level)) {
+        const ch = dev.battery.status === "charging" ? " ⚡" : "";
+        bits.push(`Battery ${dev.battery.level}%${ch}`);
+      }
+      if (dev.storage && number(dev.storage.free_bytes)) {
+        bits.push(`${bytes(dev.storage.free_bytes)} free`);
+      }
+      const meta = group("div", "android-card-meta",
+        node("span", dev.device_id, "machine"),
+        ...bits.map((b) => node("span", b)),
+      );
+      const pills = [];
+      if (dev.lock_state && dev.lock_state !== "free") {
+        pills.push(node("span", `Locked: ${text(dev.lock_owner, dev.lock_state)}`, "android-pill is-busy"));
+      }
+      if (dev.node && dev.node.app_version) {
+        pills.push(node("span", `App v${dev.node.app_version}`, "android-pill"));
+      }
+      const openBtn = button(
+        isSelected ? "Workbench open" : "Open workbench",
+        isSelected ? "primary" : "secondary",
+        `android-open:${dev.device_id}`,
+        () => openAndroidWorkbench(dev.device_id),
+      );
+      const card = group("article", `android-card${isSelected ? " is-selected" : ""}`,
+        head,
+        meta,
+        pills.length ? group("div", "android-card-meta", ...pills) : null,
+        group("div", "android-card-actions", openBtn),
+      );
+      return card;
+    }));
+  }
+
+  function selectAndroidSubtab(name) {
+    androidWb.subtab = name;
+    const map = [
+      ["screen", androidUi.subtabScreen, androidUi.viewScreen],
+      ["files", androidUi.subtabFiles, androidUi.viewFiles],
+      ["apk", androidUi.subtabApk, androidUi.viewApk],
+    ];
+    map.forEach(([key, tabBtn, panel]) => {
+      const active = key === name;
+      tabBtn.setAttribute("aria-pressed", String(active));
+      panel.hidden = !active;
+    });
+    if (name !== "screen") stopAndroidAutoFrame();
+    if (name === "files" && androidWb.selectedId && androidAdbOnline(androidDeviceById(androidWb.selectedId)) && !androidWb.filesData) {
+      loadAndroidFiles(androidWb.filesPath || "/sdcard");
+    }
+    if (name === "apk") loadAndroidApks();
+  }
+
+  async function openAndroidWorkbench(deviceId) {
+    const dev = androidDeviceById(deviceId);
+    if (!dev) return;
+    if (androidWb.selectedId && androidWb.selectedId !== deviceId) {
+      stopAndroidAutoFrame();
+      await releaseAndroidLease(false);
+    }
+    androidWb.selectedId = deviceId;
+    androidWb.displays = [];
+    androidWb.selectedDisplay = 0;
+    androidWb.selectedPhysicalId = null;
+    androidWb.filesData = null;
+    androidWb.confirmDeletePath = null;
+    androidUi.copyPanel.hidden = true;
+    error(androidUi.wbError, "");
+    androidUi.wbStatus.textContent = "";
+    androidUi.wbTitle.textContent = text(dev.name, dev.device_id);
+    const metaParts = [dev.device_id, androidTransportLabel(dev)];
+    if (dev.serial) metaParts.push(`serial ${dev.serial}`);
+    if (dev.bridge_host) metaParts.push(`bridge ${dev.bridge_host}`);
+    androidUi.wbMeta.textContent = metaParts.join(" · ");
+    androidUi.scrcpyCmd.textContent = `# 1. Start the scoped leased ADB proxy (holds only ${dev.device_id}):\nswitchyard android proxy ${dev.device_id}\n\n# 2. In another terminal, launch 60 fps scrcpy with the printed socket:\nADB_SERVER_SOCKET=tcp:127.0.0.1:<PORT> scrcpy --tunnel-forward`;
+    androidUi.apkStageTargets.value = dev.device_id;
+    androidUi.workbench.hidden = false;
+    updateAndroidLeaseUi();
+    renderAndroidRoster();
+
+    const adbReady = androidAdbOnline(dev);
+    const adbConfigured = androidHasAdb(dev);
+    androidUi.leaseToggle.hidden = !adbConfigured;
+    androidUi.screenUnavail.hidden = adbReady;
+    androidUi.screenBody.hidden = !adbReady;
+    androidUi.filesUnavail.hidden = adbReady;
+    androidUi.filesBody.hidden = !adbReady;
+    androidUi.apkInstallSubmit.disabled = !adbReady;
+    androidUi.apkAdbNote.textContent = adbReady
+      ? `Streams the APK directly to ${text(dev.name, dev.device_id)} over ${androidTransportLabel(dev)} with SHA-256 verification.`
+      : (adbConfigured
+        ? "This device's ADB transport is currently offline. Connect USB/Wireless ADB or stage the APK in Deploy Inbox."
+        : "ADB bridge is not configured for this companion-only device. Stage the APK in Deploy Inbox instead.");
+
+    if (!adbReady) {
+      const msg = adbConfigured
+        ? "ADB transport is offline. Reconnect USB or Wireless ADB, or use Install & stage APK -> Deploy Inbox."
+        : "Companion-only device (no ADB bridge). Use Install & stage APK -> Deploy Inbox, or CLI `switchyard android node-push` for config sync.";
+      androidUi.screenUnavail.textContent = msg;
+      androidUi.filesUnavail.textContent = msg;
+      selectAndroidSubtab("apk");
+      return;
+    }
+
+    // Build quick root chips for file browser
+    const roots = ["/sdcard", "/sdcard/Download", ...array(dev.sync_roots)];
+    const uniqueRoots = [...new Set(roots)];
+    androidUi.filesRoots.replaceChildren(...uniqueRoots.map((rootPath) =>
+      button(rootPath, "quiet machine", `android-root:${rootPath}`, () => loadAndroidFiles(rootPath)),
+    ));
+    androidWb.filesPath = uniqueRoots[0] || "/sdcard";
+    androidUi.filesPath.value = androidWb.filesPath;
+
+    selectAndroidSubtab(androidWb.subtab);
+    await loadAndroidDisplays();
+    if (androidWb.subtab === "screen") await refreshAndroidFrame(false);
+    if (androidWb.subtab === "files") await loadAndroidFiles(androidWb.filesPath);
+    loadAndroidApks();
+  }
+
+  async function loadAndroidDisplays() {
+    if (!androidWb.selectedId) return;
+    const lq = androidLeaseQuery();
+    const url = `/api/android/devices/${encodeURIComponent(androidWb.selectedId)}/displays${lq ? `?${lq}` : ""}`;
+    try {
+      const data = await api(url);
+      androidWb.displays = array(data.displays);
+    } catch (cause) {
+      androidWb.displays = [{ display_id: 0, physical_id: null, name: "Primary Screen", width: null, height: null }];
+    }
+    if (!androidWb.displays.length) {
+      androidWb.displays = [{ display_id: 0, physical_id: null, name: "Primary Screen", width: null, height: null }];
+    }
+    androidUi.displaySelect.replaceChildren(...androidWb.displays.map((d) => {
+      const dims = d.width && d.height ? ` (${d.width}×${d.height})` : "";
+      const opt = node("option", `Display ${d.display_id}: ${text(d.name, "Screen")}${dims}`);
+      opt.value = String(d.display_id);
+      return opt;
+    }));
+    const first = androidWb.displays[0];
+    androidWb.selectedDisplay = first.display_id;
+    androidWb.selectedPhysicalId = first.physical_id || null;
+    androidUi.displaySelect.value = String(first.display_id);
+  }
+
+  async function refreshAndroidFrame(quiet = false) {
+    if (!androidWb.selectedId || androidWb.frameBusy) return;
+    androidWb.frameBusy = true;
+    if (!quiet) {
+      androidUi.frameRefresh.disabled = true;
+      error(androidUi.wbError, "");
+    }
+    const params = new URLSearchParams();
+    params.set("display", String(androidWb.selectedDisplay));
+    if (androidWb.selectedPhysicalId) params.set("physical_id", androidWb.selectedPhysicalId);
+    const lid = androidActiveLeaseId();
+    if (lid) params.set("lease_id", lid);
+    try {
+      const resp = await fetch(`/api/android/devices/${encodeURIComponent(androidWb.selectedId)}/frame?${params.toString()}`, {
+        cache: "no-store",
+        headers: { Accept: "image/png" },
+      });
+      if (!resp.ok) {
+        let msg = `Frame failed (HTTP ${resp.status}).`;
+        try { const errJson = await resp.json(); if (errJson?.error) msg = errJson.error; } catch (e) { /* ignore */ }
+        throw new Error(msg);
+      }
+      const blob = await resp.blob();
+      const bitmap = await createImageBitmap(blob);
+      const canvas = androidUi.canvas;
+      const w = Number(resp.headers.get("X-Screen-Width")) || bitmap.width;
+      const h = Number(resp.headers.get("X-Screen-Height")) || bitmap.height;
+      androidWb.screenWidth = w;
+      androidWb.screenHeight = h;
+      canvas.width = bitmap.width;
+      canvas.height = bitmap.height;
+      const ctx = canvas.getContext("2d");
+      ctx.drawImage(bitmap, 0, 0);
+      bitmap.close();
+      const elapsed = resp.headers.get("X-Elapsed-Seconds");
+      androidUi.screenInfo.textContent = `Display ${androidWb.selectedDisplay} · ${w}×${h}${elapsed ? ` · captured in ${elapsed}s` : ""} · Click to tap, drag to swipe.`;
+    } catch (cause) {
+      error(androidUi.wbError, cause.message);
+      if (quiet) stopAndroidAutoFrame();
+    } finally {
+      androidWb.frameBusy = false;
+      androidUi.frameRefresh.disabled = false;
+    }
+  }
+
+  function canvasEventToDeviceCoords(event) {
+    const rect = androidUi.canvas.getBoundingClientRect();
+    const dw = androidWb.screenWidth || androidUi.canvas.width;
+    const dh = androidWb.screenHeight || androidUi.canvas.height;
+    if (!rect.width || !rect.height || !dw || !dh) return null;
+    const rx = Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width));
+    const ry = Math.max(0, Math.min(1, (event.clientY - rect.top) / rect.height));
+    return { x: Math.round(rx * dw), y: Math.round(ry * dh), cx: rx * androidUi.canvas.width, cy: ry * androidUi.canvas.height };
+  }
+
+  function drawTouchFeedback(cx, cy, cx2 = null, cy2 = null) {
+    const ctx = androidUi.canvas.getContext("2d");
+    if (!ctx) return;
+    ctx.save();
+    ctx.strokeStyle = "#57d98b";
+    ctx.lineWidth = Math.max(3, Math.round(androidUi.canvas.width / 240));
+    ctx.beginPath();
+    ctx.arc(cx, cy, Math.max(12, Math.round(androidUi.canvas.width / 45)), 0, Math.PI * 2);
+    ctx.stroke();
+    if (cx2 !== null && cy2 !== null) {
+      ctx.beginPath();
+      ctx.moveTo(cx, cy);
+      ctx.lineTo(cx2, cy2);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  async function sendAndroidInput(payload, label) {
+    if (!androidWb.selectedId) return;
+    error(androidUi.wbError, "");
+    const body = { ...payload, display_id: androidWb.selectedDisplay };
+    const lid = androidActiveLeaseId();
+    if (lid) body.lease_id = lid;
+    androidUi.wbStatus.textContent = `Sending ${label}…`;
+    try {
+      await api(`/api/android/devices/${encodeURIComponent(androidWb.selectedId)}/input`, body, 25000);
+      androidUi.wbStatus.textContent = `Sent ${label}.`;
+      window.setTimeout(() => {
+        if (currentTab === "android" && androidWb.subtab === "screen" && !androidWb.frameBusy) refreshAndroidFrame(true);
+      }, 350);
+    } catch (cause) {
+      error(androidUi.wbError, cause.message);
+      androidUi.wbStatus.textContent = "";
+    }
+  }
+
+  async function saveAndroidScreenshotArtifact() {
+    if (!androidWb.selectedId) return;
+    androidUi.saveArtifact.disabled = true;
+    error(androidUi.wbError, "");
+    androidUi.wbStatus.textContent = "Capturing and saving screenshot to Artifacts…";
+    try {
+      const body = { publish_artifact: true, display_id: androidWb.selectedDisplay };
+      const lid = androidActiveLeaseId();
+      if (lid) body.lease_id = lid;
+      const res = await api(`/api/android/devices/${encodeURIComponent(androidWb.selectedId)}/screenshot`, body, 60000);
+      const artId = res.artifact?.id;
+      androidUi.wbStatus.textContent = artId ? `Saved to Artifacts (${artId}).` : "Saved to Artifacts.";
+      pubArt.data = null;
+    } catch (cause) {
+      error(androidUi.wbError, cause.message);
+      androidUi.wbStatus.textContent = "";
+    } finally {
+      androidUi.saveArtifact.disabled = false;
+    }
+  }
+
+  async function loadAndroidFiles(remotePath) {
+    if (!androidWb.selectedId) return;
+    const clean = String(remotePath || "/sdcard").trim() || "/sdcard";
+    androidWb.filesPath = clean;
+    androidUi.filesPath.value = clean;
+    androidWb.confirmDeletePath = null;
+    error(androidUi.wbError, "");
+    androidUi.wbStatus.textContent = `Listing ${clean}…`;
+    const params = new URLSearchParams({ path: clean });
+    const lid = androidActiveLeaseId();
+    if (lid) params.set("lease_id", lid);
+    try {
+      const data = await api(`/api/android/devices/${encodeURIComponent(androidWb.selectedId)}/files?${params.toString()}`, undefined, 45000);
+      androidWb.filesData = data;
+      renderAndroidFiles();
+      androidUi.wbStatus.textContent = `${array(data.entries).length} item(s) in ${data.path}${data.truncated ? " (truncated)" : ""}.`;
+    } catch (cause) {
+      error(androidUi.wbError, cause.message);
+      androidUi.wbStatus.textContent = "";
+      androidUi.filesList.replaceChildren(empty("Could not list remote directory."));
+    }
+  }
+
+  function renderAndroidFiles() {
+    const entries = array(androidWb.filesData?.entries);
+    if (!entries.length) {
+      androidUi.filesList.replaceChildren(empty("Directory is empty."));
+      return;
+    }
+    const header = group("div", "android-file-row is-head",
+      node("span", "Type"),
+      node("span", "Name"),
+      node("span", "Size"),
+      node("span", "Modified"),
+      node("span", "Actions"),
+    );
+    const lid = androidActiveLeaseId();
+    const rows = entries.map((item) => {
+      const badge = node("span", item.is_dir ? "DIR" : "FILE", `android-pill${item.is_dir ? " is-online" : ""}`);
+      let nameCell;
+      if (item.is_dir) {
+        const dirBtn = node("button", item.name, "android-file-dir-btn android-file-name");
+        dirBtn.type = "button";
+        dirBtn.addEventListener("click", () => loadAndroidFiles(item.path));
+        nameCell = dirBtn;
+      } else {
+        nameCell = node("span", item.name, "android-file-name machine");
+      }
+      const sizeCell = node("span", item.is_dir ? "—" : bytes(item.size_bytes), "machine");
+      const mtimeCell = node("span", item.mtime ? timestamp(item.mtime * 1000) : "—");
+      const actions = [];
+      if (!item.is_dir) {
+        const dlParams = new URLSearchParams({ path: item.path });
+        if (lid) dlParams.set("lease_id", lid);
+        const dl = node("a", "Download", "button secondary");
+        dl.href = `/api/android/devices/${encodeURIComponent(androidWb.selectedId)}/files/download?${dlParams.toString()}`;
+        actions.push(dl);
+      }
+      actions.push(button("Copy / Move", "secondary control-only", `android-copy:${item.path}`, () => {
+        androidUi.copySrc.value = item.path;
+        androidUi.copyDst.value = `${item.path}.copy`;
+        androidUi.copyMode.value = "copy";
+        androidUi.copyPanel.hidden = false;
+        androidUi.copyDst.focus();
+      }));
+      const confirming = androidWb.confirmDeletePath === item.path;
+      actions.push(button(
+        confirming ? "Confirm delete" : "Delete",
+        confirming ? "primary control-only" : "quiet control-only",
+        `android-del:${item.path}`,
+        () => {
+          if (androidWb.confirmDeletePath === item.path) runAndroidFileOp({ action: "delete", remote_path: item.path, recursive: item.is_dir }, `delete ${item.name}`);
+          else { androidWb.confirmDeletePath = item.path; renderAndroidFiles(); }
+        },
+      ));
+      if (confirming) {
+        actions.push(button("Cancel", "quiet control-only", null, () => {
+          androidWb.confirmDeletePath = null;
+          renderAndroidFiles();
+        }));
+      }
+      return group("div", "android-file-row", badge, nameCell, sizeCell, mtimeCell, group("div", "android-file-actions", ...actions));
+    });
+    androidUi.filesList.replaceChildren(header, ...rows);
+  }
+
+  async function runAndroidFileOp(payload, label) {
+    if (!androidWb.selectedId) return;
+    error(androidUi.wbError, "");
+    androidUi.wbStatus.textContent = `Running ${label}…`;
+    const body = { ...payload };
+    const lid = androidActiveLeaseId();
+    if (lid) body.lease_id = lid;
+    try {
+      await api(`/api/android/devices/${encodeURIComponent(androidWb.selectedId)}/files/op`, body, 60000);
+      androidUi.copyPanel.hidden = true;
+      androidWb.confirmDeletePath = null;
+      await loadAndroidFiles(androidWb.filesPath);
+      androidUi.wbStatus.textContent = `Completed ${label}.`;
+    } catch (cause) {
+      error(androidUi.wbError, cause.message);
+      androidUi.wbStatus.textContent = "";
+    }
+  }
+
+  async function loadAndroidApks() {
+    try {
+      const data = await api("/api/android/apks");
+      androidWb.apks = data;
+      renderAndroidApks();
+    } catch (cause) {
+      androidUi.apksList.replaceChildren(empty("Could not load Deploy Inbox APKs."));
+    }
+  }
+
+  function renderAndroidApks() {
+    const apks = array(androidWb.apks?.apks);
+    androidUi.apksCount.textContent = apks.length ? `${apks.length} staged` : "Empty";
+    if (!apks.length) {
+      androidUi.apksList.replaceChildren(empty("No APKs staged in Deploy Inbox."));
+      return;
+    }
+    androidUi.apksList.replaceChildren(...apks.map((item) => {
+      const title = text(item.label, text(item.filename, item.id));
+      const sub = [item.filename, item.version_name ? `v${item.version_name}` : null, item.sha256 ? `sha256:${item.sha256.slice(0, 12)}` : null].filter(Boolean).join(" · ");
+      const targets = array(item.assignments).map((t) => `${t.device_id}:${t.status}`).join(", ") || "—";
+      const dl = node("a", "Download", "button secondary");
+      dl.href = `/api/android/apks/${encodeURIComponent(item.id)}/download`;
+      const confirming = androidWb.confirmDeleteApkId === item.id;
+      const actions = [dl];
+      actions.push(button(
+        confirming ? "Confirm delete" : "Delete",
+        confirming ? "primary control-only" : "quiet control-only",
+        `android-del-apk:${item.id}`,
+        async () => {
+          if (androidWb.confirmDeleteApkId !== item.id) {
+            androidWb.confirmDeleteApkId = item.id;
+            renderAndroidApks();
+            return;
+          }
+          try {
+            await api(`/api/android/apks/${encodeURIComponent(item.id)}/delete`, {});
+            androidWb.confirmDeleteApkId = null;
+            androidUi.wbStatus.textContent = `Deleted staged APK ${title}.`;
+            loadAndroidApks();
+          } catch (cause) {
+            error(androidUi.wbError, cause.message);
+          }
+        },
+      ));
+      if (confirming) {
+        actions.push(button("Cancel", "quiet control-only", null, () => {
+          androidWb.confirmDeleteApkId = null;
+          renderAndroidApks();
+        }));
+      }
+      return group("div", "android-apk-row",
+        group("div", "android-file-name", node("strong", title), node("div", sub, "field-note")),
+        node("span", targets, "machine"),
+        node("span", bytes(item.size_bytes), "machine"),
+        group("div", "android-file-actions", ...actions),
+      );
+    }));
+  }
+
+  async function loadAndroid(announce = false) {
+    if (androidWb.loading || signedOut) return;
+    androidWb.loading = true;
+    androidUi.refresh.disabled = true;
+    error(androidUi.error, "");
+    if (announce) androidUi.status.textContent = "Reloading Android devices…";
+    try {
+      const data = await api("/api/android/devices?probe=1", undefined, 30000);
+      androidWb.data = data;
+      renderAndroidRoster();
+      if (announce) androidUi.status.textContent = `Loaded ${array(data.devices).length} Android device(s).`;
+      if (androidWb.selectedId && !androidDeviceById(androidWb.selectedId)) {
+        androidUi.workbench.hidden = true;
+        androidWb.selectedId = null;
+      }
+    } catch (cause) {
+      error(androidUi.error, cause.message);
+      if (!androidWb.data) androidUi.list.replaceChildren(empty("Could not load Android devices."));
+    } finally {
+      androidWb.loading = false;
+      androidUi.refresh.disabled = false;
+    }
+  }
+
   // --- Views ---
-  const TAB_TITLES = { workloads: "Workloads", "lan-urls": "LAN URLs", hosts: "Hosts", agents: "Agents", artifacts: "Artifacts", playbooks: "Playbooks", access: "Access", migration: "Cold migration", receipts: "Audit log" };
+  const TAB_TITLES = { workloads: "Workloads", "lan-urls": "LAN URLs", hosts: "Hosts", android: "Android", agents: "Agents", artifacts: "Artifacts", playbooks: "Playbooks", access: "Access", migration: "Cold migration", receipts: "Audit log" };
   let currentTab = "workloads";
   function selectTab(name, focus = false) {
     tabs.forEach((tab) => {
@@ -5466,6 +6192,7 @@
     if (name === "lan-urls" && fleet) loadLanUrls(); else scheduleLanPoll();
     if (name === "agents" && fleet) loadAiQuota();
     if (name === "artifacts" && fleet) loadPublishedArtifacts();
+    if (name === "android" && fleet) loadAndroid(); else stopAndroidAutoFrame();
   }
   // "/" jumps to the current view's filter, as in most consoles and code hosts.
   document.addEventListener("keydown", (event) => {
@@ -5540,8 +6267,228 @@
   pubArtUi.project.addEventListener("change", renderPublishedArtifacts);
   pubArtUi.close.addEventListener("click", () => closeArtifactPreview(true));
   pubArtUi.copy.addEventListener("click", () => { if (pubArt.selected) copyArtifactLink(pubArt.selected, pubArtUi.previewStatus); });
+  androidUi.refresh.addEventListener("click", () => loadAndroid(true));
+  androidUi.pairToggle.addEventListener("click", () => {
+    androidUi.pairPanel.hidden = !androidUi.pairPanel.hidden;
+    if (!androidUi.pairPanel.hidden) androidUi.pairAddress.focus();
+  });
+  androidUi.pairClose.addEventListener("click", () => { androidUi.pairPanel.hidden = true; });
+  androidUi.pairForm.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    error(androidUi.pairError, "");
+    androidUi.pairSubmit.disabled = true;
+    androidUi.pairStatus.textContent = "Pairing wireless ADB device…";
+    try {
+      const res = await api("/api/android/pair", {
+        address: androidUi.pairAddress.value.trim(),
+        code: androidUi.pairCode.value.trim(),
+      });
+      androidUi.pairStatus.textContent = text(res.message, "Paired successfully.");
+      androidUi.pairForm.reset();
+      loadAndroid(false);
+    } catch (cause) {
+      error(androidUi.pairError, cause.message);
+      androidUi.pairStatus.textContent = "";
+    } finally {
+      androidUi.pairSubmit.disabled = false;
+    }
+  });
+  androidUi.leaseToggle.addEventListener("click", toggleAndroidLease);
+  androidUi.wbClose.addEventListener("click", async () => {
+    stopAndroidAutoFrame();
+    await releaseAndroidLease(false);
+    androidWb.selectedId = null;
+    androidUi.workbench.hidden = true;
+    renderAndroidRoster();
+  });
+  androidUi.subtabScreen.addEventListener("click", () => selectAndroidSubtab("screen"));
+  androidUi.subtabFiles.addEventListener("click", () => selectAndroidSubtab("files"));
+  androidUi.subtabApk.addEventListener("click", () => selectAndroidSubtab("apk"));
+  androidUi.displaySelect.addEventListener("change", () => {
+    const id = Number(androidUi.displaySelect.value);
+    const found = androidWb.displays.find((d) => d.display_id === id);
+    androidWb.selectedDisplay = Number.isFinite(id) ? id : 0;
+    androidWb.selectedPhysicalId = found?.physical_id || null;
+    refreshAndroidFrame(false);
+  });
+  androidUi.frameRefresh.addEventListener("click", () => refreshAndroidFrame(false));
+  androidUi.frameAuto.addEventListener("change", () => {
+    if (androidUi.frameAuto.checked) {
+      refreshAndroidFrame(true).then(scheduleAndroidAutoFrame);
+    } else {
+      stopAndroidAutoFrame();
+    }
+  });
+  androidUi.saveArtifact.addEventListener("click", saveAndroidScreenshotArtifact);
+  androidUi.canvas.addEventListener("pointerdown", (event) => {
+    if (document.documentElement.classList.contains("is-view-only")) return;
+    const coords = canvasEventToDeviceCoords(event);
+    if (!coords) return;
+    androidWb.pointerStart = { ...coords, clientX: event.clientX, clientY: event.clientY, t: Date.now() };
+    androidUi.canvas.setPointerCapture?.(event.pointerId);
+  });
+  androidUi.canvas.addEventListener("pointerup", (event) => {
+    const start = androidWb.pointerStart;
+    androidWb.pointerStart = null;
+    if (!start || document.documentElement.classList.contains("is-view-only")) return;
+    const end = canvasEventToDeviceCoords(event);
+    if (!end) return;
+    const dist = Math.hypot(event.clientX - start.clientX, event.clientY - start.clientY);
+    if (dist < 12) {
+      drawTouchFeedback(end.cx, end.cy);
+      sendAndroidInput({ action: "tap", x: end.x, y: end.y }, `tap (${end.x}, ${end.y})`);
+    } else {
+      const duration = Math.max(120, Math.min(2000, Date.now() - start.t));
+      drawTouchFeedback(start.cx, start.cy, end.cx, end.cy);
+      sendAndroidInput({ action: "swipe", x1: start.x, y1: start.y, x2: end.x, y2: end.y, duration_ms: duration }, `swipe (${start.x},${start.y})→(${end.x},${end.y})`);
+    }
+  });
+  document.querySelectorAll("[data-android-key]").forEach((btn) => {
+    btn.addEventListener("click", () => sendAndroidInput({ action: "keyevent", keycode: btn.dataset.androidKey }, btn.textContent.trim()));
+  });
+  androidUi.textForm.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const val = androidUi.textInput.value;
+    if (!val) return;
+    androidUi.textSend.disabled = true;
+    await sendAndroidInput({ action: "text", text: val }, "text input");
+    androidUi.textInput.value = "";
+    androidUi.textSend.disabled = false;
+  });
+  androidUi.scrcpyCopy.addEventListener("click", async () => {
+    if (!androidWb.selectedId) return;
+    const cmd = `switchyard android proxy ${androidWb.selectedId}`;
+    try {
+      await navigator.clipboard.writeText(cmd);
+      androidUi.wbStatus.textContent = `Copied: ${cmd}`;
+    } catch (cause) {
+      androidUi.wbStatus.textContent = cmd;
+    }
+  });
+  androidUi.filesNav.addEventListener("submit", (event) => {
+    event.preventDefault();
+    loadAndroidFiles(androidUi.filesPath.value);
+  });
+  androidUi.filesUp.addEventListener("click", () => {
+    const cur = (androidWb.filesPath || "/sdcard").replace(/\/+$/, "");
+    const idx = cur.lastIndexOf("/");
+    const parent = idx > 0 ? cur.slice(0, idx) : "/";
+    loadAndroidFiles(parent);
+  });
+  androidUi.filesReload.addEventListener("click", () => loadAndroidFiles(androidWb.filesPath));
+  androidUi.uploadForm.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const file = androidUi.uploadFile.files?.[0];
+    if (!file || !androidWb.selectedId) return;
+    const base = (androidWb.filesPath || "/sdcard").replace(/\/+$/, "");
+    const targetPath = `${base}/${file.name}`;
+    const params = new URLSearchParams({ path: targetPath, backup: androidUi.uploadBackup.checked ? "1" : "0" });
+    const lid = androidActiveLeaseId();
+    if (lid) params.set("lease_id", lid);
+    error(androidUi.wbError, "");
+    androidUi.uploadSubmit.disabled = true;
+    androidUi.wbStatus.textContent = `Uploading ${file.name} (${bytes(file.size)}) to ${targetPath}…`;
+    try {
+      await apiBinary(`/api/android/devices/${encodeURIComponent(androidWb.selectedId)}/files/upload?${params.toString()}`, file);
+      androidUi.uploadForm.reset();
+      await loadAndroidFiles(androidWb.filesPath);
+      androidUi.wbStatus.textContent = `Uploaded ${file.name} to ${targetPath}.`;
+    } catch (cause) {
+      error(androidUi.wbError, cause.message);
+      androidUi.wbStatus.textContent = "";
+    } finally {
+      androidUi.uploadSubmit.disabled = false;
+    }
+  });
+  androidUi.mkdirForm.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const name = androidUi.mkdirName.value.trim().replace(/^\/+|\/+$/g, "");
+    if (!name || name.includes("/")) {
+      error(androidUi.wbError, "Enter a single folder name without slashes.");
+      return;
+    }
+    const base = (androidWb.filesPath || "/sdcard").replace(/\/+$/, "");
+    androidUi.mkdirSubmit.disabled = true;
+    await runAndroidFileOp({ action: "mkdir", remote_path: `${base}/${name}` }, `create folder ${name}`);
+    androidUi.mkdirName.value = "";
+    androidUi.mkdirSubmit.disabled = false;
+  });
+  androidUi.copyClose.addEventListener("click", () => { androidUi.copyPanel.hidden = true; });
+  androidUi.copyForm.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const mode = androidUi.copyMode.value;
+    const src = androidUi.copySrc.value.trim();
+    const dst = androidUi.copyDst.value.trim();
+    if (!src || !dst) return;
+    androidUi.copySubmit.disabled = true;
+    await runAndroidFileOp({ action: mode, src_path: src, dst_path: dst }, `${mode} to ${dst}`);
+    androidUi.copySubmit.disabled = false;
+  });
+  androidUi.apkInstallForm.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const file = androidUi.apkInstallFile.files?.[0];
+    if (!file || !androidWb.selectedId) return;
+    const params = new URLSearchParams({
+      replace: androidUi.apkReplace.checked ? "1" : "0",
+      grant: androidUi.apkGrant.checked ? "1" : "0",
+      downgrade: androidUi.apkDowngrade.checked ? "1" : "0",
+    });
+    const lid = androidActiveLeaseId();
+    if (lid) params.set("lease_id", lid);
+    error(androidUi.wbError, "");
+    androidUi.apkInstallSubmit.disabled = true;
+    androidUi.wbStatus.textContent = `Installing ${file.name} (${bytes(file.size)}) via ADB…`;
+    try {
+      const res = await apiBinary(
+        `/api/android/devices/${encodeURIComponent(androidWb.selectedId)}/install?${params.toString()}`,
+        file,
+        "application/vnd.android.package-archive",
+        240000,
+      );
+      androidUi.apkInstallForm.reset();
+      androidUi.apkReplace.checked = true;
+      androidUi.wbStatus.textContent = `Installed ${file.name} (${res.elapsed_seconds ?? ""}s, sha256:${String(res.sha256 || "").slice(0, 12)}).`;
+    } catch (cause) {
+      error(androidUi.wbError, cause.message);
+      androidUi.wbStatus.textContent = "";
+    } finally {
+      androidUi.apkInstallSubmit.disabled = false;
+    }
+  });
+  androidUi.apkStageForm.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const file = androidUi.apkStageFile.files?.[0];
+    if (!file) return;
+    const params = new URLSearchParams({
+      filename: file.name,
+      targets: androidUi.apkStageTargets.value.trim() || "*",
+    });
+    if (androidUi.apkStageLabel.value.trim()) params.set("label", androidUi.apkStageLabel.value.trim());
+    if (androidUi.apkStageVersion.value.trim()) params.set("version", androidUi.apkStageVersion.value.trim());
+    if (androidUi.apkStageNotes.value.trim()) params.set("notes", androidUi.apkStageNotes.value.trim());
+    error(androidUi.wbError, "");
+    androidUi.apkStageSubmit.disabled = true;
+    androidUi.wbStatus.textContent = `Staging ${file.name} (${bytes(file.size)}) in Deploy Inbox…`;
+    try {
+      const res = await apiBinary(
+        `/api/android/apks/stage?${params.toString()}`,
+        file,
+        "application/vnd.android.package-archive",
+        240000,
+      );
+      androidUi.apkStageForm.reset();
+      if (androidWb.selectedId) androidUi.apkStageTargets.value = androidWb.selectedId;
+      androidUi.wbStatus.textContent = `Staged ${file.name} (${res.apk?.id || res.id || "ok"}) in Deploy Inbox.`;
+      loadAndroidApks();
+    } catch (cause) {
+      error(androidUi.wbError, cause.message);
+      androidUi.wbStatus.textContent = "";
+    } finally {
+      androidUi.apkStageSubmit.disabled = false;
+    }
+  });
   document.addEventListener("visibilitychange", () => {
-    if (document.hidden) stopAccessPoll();
+    if (document.hidden) { stopAccessPoll(); stopAndroidAutoFrame(); }
     else if (currentTab === "access" || pendingRequests().length) loadAccess();
     schedulePlaybookPoll();
     scheduleLanPoll();
@@ -5695,7 +6642,7 @@
       if (host) updateObserveButton(button, host);
     });
   }, 1000);
-  window.addEventListener("pagehide", () => { pageClosed = true; pauseStream(); stopAccessPoll(); window.clearTimeout(pb.timer); pb.timer = null; window.clearTimeout(lan.timer); lan.timer = null; });
+  window.addEventListener("pagehide", () => { pageClosed = true; pauseStream(); stopAccessPoll(); stopAndroidAutoFrame(); releaseAndroidLease(true); window.clearTimeout(pb.timer); pb.timer = null; window.clearTimeout(lan.timer); lan.timer = null; });
   // Only a page restored from the back-forward cache needs restarting; a fresh load starts in boot().
   window.addEventListener("pageshow", (event) => { if (!event.persisted) return; pageClosed = false; startStream(); scheduleAccessPoll(); schedulePlaybookPoll(); scheduleLanPoll(); });
   boot();

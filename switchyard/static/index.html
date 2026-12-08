@@ -19,6 +19,7 @@
         <button id="tab-workloads" role="tab" aria-controls="panel-workloads" aria-selected="true" tabindex="0" type="button">Workloads</button>
         <button id="tab-lan-urls" role="tab" aria-controls="panel-lan-urls" aria-selected="false" tabindex="-1" type="button">LAN URLs</button>
         <button id="tab-hosts" role="tab" aria-controls="panel-hosts" aria-selected="false" tabindex="-1" type="button">Hosts</button>
+        <button id="tab-android" role="tab" aria-controls="panel-android" aria-selected="false" tabindex="-1" type="button">Android <span id="android-tab-count" class="tab-count" hidden></span></button>
         <button id="tab-agents" role="tab" aria-controls="panel-agents" aria-selected="false" tabindex="-1" type="button">Agents</button>
         <button id="tab-artifacts" role="tab" aria-controls="panel-artifacts" aria-selected="false" tabindex="-1" type="button">Artifacts <span id="artifacts-tab-count" class="tab-count" hidden></span></button>
         <button id="tab-playbooks" role="tab" aria-controls="panel-playbooks" aria-selected="false" tabindex="-1" type="button">Playbooks <span id="run-badge" class="tab-count" hidden></span></button>
@@ -327,6 +328,162 @@
           </section>
         </section>
         </aside>
+      </div>
+    </section>
+    <section id="panel-android" role="tabpanel" aria-labelledby="tab-android" hidden>
+      <div class="desk">
+        <div class="section-heading">
+          <h2>Android</h2>
+          <span id="android-count" class="count"></span>
+          <button id="android-refresh" class="button secondary" type="button">Reload devices</button>
+          <button id="android-pair-toggle" class="button secondary control-only" type="button">Pair wireless ADB</button>
+        </div>
+        <p class="section-note">Unified USB, Wireless ADB, and companion Android devices. Interactive screen control, file browsing, and direct APK installs hold a Switchyard device lease automatically.</p>
+        <p id="android-status" class="status-line" role="status"></p>
+        <p id="android-error" class="error-message" role="alert" hidden></p>
+        <section id="android-pair-panel" class="side-panel android-pair-panel control-only" aria-labelledby="android-pair-title" hidden>
+          <div class="side-head"><h3 id="android-pair-title">Pair Wireless ADB</h3><button id="android-pair-close" class="button quiet" type="button">Close</button></div>
+          <p class="section-note">On the Android device, open Developer options, Wireless debugging, Pair device with pairing code, and enter the IP:port and 6-digit code.</p>
+          <form id="android-pair-form" class="operation-form" autocomplete="off">
+            <div class="operation-fields">
+              <label for="android-pair-address">Pairing IP:port<input id="android-pair-address" class="machine" placeholder="192.0.2.50:37123" maxlength="128" required></label>
+              <label for="android-pair-code">6-digit code<input id="android-pair-code" class="machine" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" placeholder="123456" required></label>
+            </div>
+            <div class="shell-actions"><button id="android-pair-submit" class="button primary" type="submit">Pair device</button></div>
+          </form>
+          <p id="android-pair-status" class="status-line" role="status"></p>
+          <p id="android-pair-error" class="error-message" role="alert" hidden></p>
+        </section>
+        <div id="android-devices-list" class="android-roster"><p class="empty-state">Loading Android devices.</p></div>
+        <section id="android-workbench" class="android-workbench" aria-labelledby="android-wb-title" hidden>
+          <div class="android-wb-head">
+            <div class="android-wb-identity">
+              <h3 id="android-wb-title" tabindex="-1">Device workbench</h3>
+              <p id="android-wb-meta" class="field-note"></p>
+            </div>
+            <div class="android-wb-actions">
+              <button id="android-lease-toggle" class="button secondary control-only" type="button">Hold device lease</button>
+              <button id="android-wb-close" class="button quiet" type="button">Close workbench</button>
+            </div>
+          </div>
+          <div class="android-subtabs" role="group" aria-label="Android device tools">
+            <button id="android-subtab-screen" aria-pressed="true" type="button">Screen &amp; tap</button>
+            <button id="android-subtab-files" aria-pressed="false" type="button">File browser</button>
+            <button id="android-subtab-apk" aria-pressed="false" type="button">Install &amp; stage APK</button>
+          </div>
+          <p id="android-wb-status" class="status-line" role="status"></p>
+          <p id="android-wb-error" class="error-message" role="alert" hidden></p>
+
+          <div id="android-view-screen" class="android-tool-panel">
+            <p id="android-screen-unavail" class="empty-state" hidden></p>
+            <div id="android-screen-body">
+              <div class="android-toolbar control-only">
+                <label class="android-inline-label" for="android-display-select">Display<select id="android-display-select"></select></label>
+                <button id="android-frame-refresh" class="button secondary" type="button">Refresh frame</button>
+                <label class="approval-label android-auto-label"><input id="android-frame-auto" type="checkbox">Auto refresh (1.5s)</label>
+                <button id="android-save-artifact" class="button secondary" type="button">Save to Artifacts</button>
+              </div>
+              <div class="android-screen-layout">
+                <div class="android-screen-stage">
+                  <canvas id="android-screen-canvas" class="android-screen-canvas" width="480" height="270" aria-label="Remote Android screen; click to tap, drag to swipe"></canvas>
+                  <p id="android-screen-info" class="field-note">Click Refresh frame to capture the live screen. Click to tap; drag to swipe.</p>
+                </div>
+                <div class="android-screen-controls control-only">
+                  <div class="android-key-grid" aria-label="Hardware keys">
+                    <button class="button secondary" type="button" data-android-key="BACK">Back</button>
+                    <button class="button secondary" type="button" data-android-key="HOME">Home</button>
+                    <button class="button secondary" type="button" data-android-key="APP_SWITCH">Recents</button>
+                    <button class="button secondary" type="button" data-android-key="WAKEUP">Wake</button>
+                    <button class="button secondary" type="button" data-android-key="SLEEP">Sleep</button>
+                    <button class="button secondary" type="button" data-android-key="VOLUME_DOWN">Vol &minus;</button>
+                    <button class="button secondary" type="button" data-android-key="VOLUME_UP">Vol +</button>
+                    <button class="button secondary" type="button" data-android-key="ENTER">Enter</button>
+                  </div>
+                  <form id="android-text-form" class="android-inline-form" autocomplete="off">
+                    <label for="android-text-input">Send text<input id="android-text-input" maxlength="256" placeholder="Type text to send to focused field"></label>
+                    <button id="android-text-send" class="button secondary" type="submit">Send</button>
+                  </form>
+                  <details class="support-details android-scrcpy-box">
+                    <summary>60 fps scrcpy via leased ADB proxy</summary>
+                    <p class="field-note">Run the scoped proxy on your workstation to expose only this leased device on a temporary loopback ADB port, then launch scrcpy:</p>
+                    <pre id="android-scrcpy-cmd" class="android-cmd-block"></pre>
+                    <button id="android-scrcpy-copy" class="button secondary" type="button">Copy proxy command</button>
+                  </details>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div id="android-view-files" class="android-tool-panel" hidden>
+            <p id="android-files-unavail" class="empty-state" hidden></p>
+            <div id="android-files-body">
+              <div id="android-files-roots" class="android-quick-roots"></div>
+              <form id="android-files-nav" class="android-inline-form" autocomplete="off">
+                <label for="android-files-path">Remote directory<input id="android-files-path" class="machine" value="/sdcard" maxlength="1024"></label>
+                <button id="android-files-go" class="button secondary" type="submit">Open</button>
+                <button id="android-files-up" class="button secondary" type="button">Up</button>
+                <button id="android-files-reload" class="button secondary" type="button">Reload</button>
+              </form>
+              <div class="android-file-actions-bar control-only">
+                <form id="android-upload-form" class="android-inline-form">
+                  <label for="android-upload-file">Upload file to current folder<input id="android-upload-file" type="file"></label>
+                  <label class="approval-label android-auto-label"><input id="android-upload-backup" type="checkbox" checked>Back up if exists</label>
+                  <button id="android-upload-submit" class="button primary" type="submit">Upload</button>
+                </form>
+                <form id="android-mkdir-form" class="android-inline-form" autocomplete="off">
+                  <label for="android-mkdir-name">New folder<input id="android-mkdir-name" maxlength="255" placeholder="folder-name"></label>
+                  <button id="android-mkdir-submit" class="button secondary" type="submit">Create folder</button>
+                </form>
+              </div>
+              <section id="android-copy-panel" class="side-panel android-copy-panel control-only" aria-labelledby="android-copy-title" hidden>
+                <div class="side-head"><h4 id="android-copy-title">Copy or move item</h4><button id="android-copy-close" class="button quiet" type="button">Cancel</button></div>
+                <form id="android-copy-form" class="operation-form" autocomplete="off">
+                  <div class="operation-fields">
+                    <label for="android-copy-mode">Action<select id="android-copy-mode"><option value="copy">Copy (keep original)</option><option value="move">Move / rename</option></select></label>
+                    <label for="android-copy-src">Source path<input id="android-copy-src" class="machine" readonly></label>
+                    <label for="android-copy-dst">Destination path<input id="android-copy-dst" class="machine" maxlength="1024" required></label>
+                  </div>
+                  <div class="shell-actions"><button id="android-copy-submit" class="button primary" type="submit">Run file action</button></div>
+                </form>
+              </section>
+              <div id="android-files-list" class="android-files-list"><p class="empty-state">Open a folder to browse files.</p></div>
+            </div>
+          </div>
+
+          <div id="android-view-apk" class="android-tool-panel" hidden>
+            <div class="android-apk-grid control-only">
+              <section class="side-panel android-apk-card" aria-labelledby="android-apk-adb-title">
+                <h4 id="android-apk-adb-title">Install APK directly via ADB</h4>
+                <p id="android-apk-adb-note" class="field-note">Streams the APK over the Switchyard ADB bridge with SHA-256 verification and runs a silent install.</p>
+                <form id="android-apk-install-form" class="operation-form">
+                  <label for="android-apk-install-file">APK file<input id="android-apk-install-file" type="file" accept=".apk,application/vnd.android.package-archive" required></label>
+                  <div class="android-check-row">
+                    <label class="approval-label"><input id="android-apk-replace" type="checkbox" checked>Replace existing (-r)</label>
+                    <label class="approval-label"><input id="android-apk-grant" type="checkbox">Grant permissions (-g)</label>
+                    <label class="approval-label"><input id="android-apk-downgrade" type="checkbox">Allow downgrade (-d)</label>
+                  </div>
+                  <div class="shell-actions"><button id="android-apk-install-submit" class="button primary" type="submit">Install via ADB</button></div>
+                </form>
+              </section>
+              <section class="side-panel android-apk-card" aria-labelledby="android-apk-stage-title">
+                <h4 id="android-apk-stage-title">Stage APK in Deploy Inbox</h4>
+                <p class="field-note">Works for unplugged or Tailscale companion devices. The device downloads, verifies SHA-256, and prompts for 1-tap install.</p>
+                <form id="android-apk-stage-form" class="operation-form" autocomplete="off">
+                  <label for="android-apk-stage-file">APK file<input id="android-apk-stage-file" type="file" accept=".apk,application/vnd.android.package-archive" required></label>
+                  <div class="operation-fields">
+                    <label for="android-apk-stage-targets">Target devices (comma-separated, or *)<input id="android-apk-stage-targets" class="machine" maxlength="256" required></label>
+                    <label for="android-apk-stage-label">Display label<input id="android-apk-stage-label" maxlength="128" placeholder="Optional app name"></label>
+                    <label for="android-apk-stage-version">Version<input id="android-apk-stage-version" maxlength="64" placeholder="e.g. 1.0.0"></label>
+                  </div>
+                  <label for="android-apk-stage-notes">Release notes<input id="android-apk-stage-notes" maxlength="512" placeholder="Optional notes shown on device"></label>
+                  <div class="shell-actions"><button id="android-apk-stage-submit" class="button secondary" type="submit">Stage in Deploy Inbox</button></div>
+                </form>
+              </section>
+            </div>
+            <div class="section-heading minor"><h4>Staged APKs in Deploy Inbox</h4><span id="android-apks-count" class="count"></span></div>
+            <div id="android-apks-list" class="android-files-list"><p class="empty-state">No APKs staged.</p></div>
+          </div>
+        </section>
       </div>
     </section>
     <section id="panel-agents" role="tabpanel" aria-labelledby="tab-agents" hidden>
