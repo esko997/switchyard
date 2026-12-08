@@ -339,9 +339,13 @@
     content.tabIndex = 0;
     return disclosure(key, label, content);
   }
-  // Hosts are shown by what the machine calls itself (`hostname`), as the operator asked; the server falls
-  // back to the registry ID for devices that cannot be asked. The friendly name stays as secondary text.
-  function hostLabel(host) { return host ? text(host.hostname, text(host.id, text(host.host_id))) : ""; }
+  // Linux hosts are shown by what the machine calls itself (`hostname`); Android devices have opaque
+  // serial-number hostnames, so show their friendly device name (e.g. "AYN Thor") first.
+  function hostLabel(host) {
+    if (!host) return "";
+    if (host.platform === "android" && host.name) return text(host.name, text(host.id, text(host.host_id)));
+    return text(host.hostname, text(host.id, text(host.host_id)));
+  }
   function hostName(id) {
     const host = fleet && fleet.hosts.find((item) => item.id === id);
     return host ? hostLabel(host) : text(id);

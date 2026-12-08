@@ -395,6 +395,7 @@ class AndroidFleetManager:
                 bridge_errors[bid] = str(exc)
 
         known_serials = {dev["serial"] for dev in configured.values()}
+        host_names = {h["id"]: h.get("name") or h["id"] for h in self._service.hosts().get("hosts", [])}
         nodes_data = self._service.android_nodes().list_nodes()
         nodes_by_id = {n["device_id"]: n for n in nodes_data.get("nodes", [])}
         device_rows: list[dict[str, Any]] = []
@@ -476,7 +477,7 @@ class AndroidFleetManager:
         for did, node in sorted(nodes_by_id.items()):
             device_rows.append({
                 "device_id": did,
-                "name": node.get("model") or did,
+                "name": host_names.get(did) or node.get("model") or did,
                 "serial": None,
                 "bridge_host": None,
                 "bridge_error": None,
