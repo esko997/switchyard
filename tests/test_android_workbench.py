@@ -522,5 +522,51 @@ class WorkbenchHTTPTests(unittest.TestCase):
         self.assertEqual(st, 200)
 
 
+class RemoteClientAndroidTests(unittest.TestCase):
+    def test_switchyard_remote_android_local_file_paths(self):
+        import importlib.machinery
+        import importlib.util
+        import types
+
+        remote_path = Path(__file__).resolve().parents[1] / "tools" / "switchyard-remote"
+        loader = importlib.machinery.SourceFileLoader("switchyard_remote_mod", str(remote_path))
+        spec = importlib.util.spec_from_loader("switchyard_remote_mod", loader)
+        assert spec is not None
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+
+        cfg = {
+            "control": "operator@192.0.2.5",
+            "switchyard": "/home/operator/.local/bin/switchyard",
+            "mcp": "/home/operator/.local/bin/switchyard-mcp-remote",
+            "host_id": "remote-a",
+        }
+        seen: list[tuple[list[str], bytes | None]] = []
+
+        def fake_run(argv, *, input=None, stdout=None, stdin=None, **kwargs):
+            seen.append((argv, input))
+            return types.SimpleNamespace(returncode=0, stdout=b"PULLED_BYTES")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            local_cfg = root / "retroarch.cfg"
+            local_cfg.write_bytes(b"video_driver = vulkan\n")
+            local_apk = root / "app.apk"
+            local_apk.write_bytes(b"PK\x03\x04testapk")
+            pulled_out = root / "sub" / "out.cfg"
+
+            with patch.object(mod.subprocess, "run", side_effect=fake_run):
+                self.assertEqual(mod.android_cmd(cfg, ["push", "handheld1", str(local_cfg), "/sdcard/retroarch.cfg", "--backup"]), 0)
+                self.assertEqual(seen[-1][1], b"video_driver = vulkan\n")
+                self.assertEqual(mod.android_cmd(cfg, ["install", "handheld1", str(local_apk)]), 0)
+                self.assertEqual(seen[-1][1], b"PK\x03\x04testapk")
+                self.assertEqual(mod.android_cmd(cfg, ["pull", "handheld1", "/sdcard/retroarch.cfg", str(pulled_out)]), 0)
+                self.assertEqual(pulled_out.read_bytes(), b"PULLED_BYTES")
+                self.assertEqual(mod.android_cmd(cfg, ["stage-apk", str(local_apk), "--target", "handheld1"]), 0)
+                self.assertEqual(mod.android_cmd(cfg, ["node-push", "handheld1", str(local_cfg), "/sdcard/retroarch.cfg"]), 0)
+                self.assertEqual(mod.android_cmd(cfg, ["displays", "handheld1"]), 0)
+                self.assertEqual(mod.android_cmd(cfg, ["ls", "handheld1", "/sdcard"]), 0)
+
+
 if __name__ == "__main__":
     unittest.main()
