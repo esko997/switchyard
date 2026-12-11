@@ -21,6 +21,7 @@
         <button id="tab-hosts" role="tab" aria-controls="panel-hosts" aria-selected="false" tabindex="-1" type="button">Hosts</button>
         <button id="tab-android" role="tab" aria-controls="panel-android" aria-selected="false" tabindex="-1" type="button">Android <span id="android-tab-count" class="tab-count" hidden></span></button>
         <button id="tab-agents" role="tab" aria-controls="panel-agents" aria-selected="false" tabindex="-1" type="button">Agents</button>
+        <button id="tab-notes" role="tab" aria-controls="panel-notes" aria-selected="false" tabindex="-1" type="button">Notes <span id="notes-tab-count" class="tab-count" hidden></span></button>
         <button id="tab-artifacts" role="tab" aria-controls="panel-artifacts" aria-selected="false" tabindex="-1" type="button">Artifacts <span id="artifacts-tab-count" class="tab-count" hidden></span></button>
         <button id="tab-playbooks" role="tab" aria-controls="panel-playbooks" aria-selected="false" tabindex="-1" type="button">Playbooks <span id="run-badge" class="tab-count" hidden></span></button>
         <button id="tab-access" role="tab" aria-controls="panel-access" aria-selected="false" tabindex="-1" type="button" hidden>Access <span id="access-badge" class="tab-count tab-alert" hidden></span></button>
@@ -542,6 +543,64 @@
           <p id="paseo-error" class="error-message" role="alert" hidden></p>
         </section>
         </aside>
+      </div>
+    </section>
+    <section id="panel-notes" role="tabpanel" aria-labelledby="tab-notes" hidden>
+      <div class="desk">
+        <div class="section-heading">
+          <h2>Notes</h2>
+          <span id="notes-count" class="count"></span>
+          <label class="search-label" for="notes-search"><span class="visually-hidden">Filter notes</span><input id="notes-search" type="search" placeholder="Filter notes" autocomplete="off"><kbd aria-hidden="true">/</kbd></label>
+          <button id="notes-refresh" class="button secondary" type="button">Reload</button>
+          <button id="notes-new-toggle" class="button primary control-only" type="button">New note</button>
+        </div>
+        <p class="section-note">Plain Markdown files saved directly on disk. Changes autosave after you pause typing; external edits are detected automatically.</p>
+        <p id="notes-status" class="status-line" role="status"></p>
+        <p id="notes-error" class="error-message" role="alert" hidden></p>
+        <section id="notes-new-panel" class="side-panel notes-new-panel control-only" aria-labelledby="notes-new-title" hidden>
+          <div class="side-head"><h3 id="notes-new-title">Create note</h3><button id="notes-new-close" class="button quiet" type="button">Cancel</button></div>
+          <form id="notes-new-form" class="android-inline-form" autocomplete="off">
+            <label for="notes-new-name">Title (optional)<input id="notes-new-name" maxlength="200" placeholder="Quick scratchpad, project idea…"></label>
+            <button id="notes-new-submit" class="button primary" type="submit">Create</button>
+          </form>
+        </section>
+        <div class="notes-layout">
+          <aside class="notes-sidebar" aria-label="Notes list">
+            <div id="notes-list" class="notes-list"><p class="empty-state">Loading notes.</p></div>
+          </aside>
+          <section id="notes-pane" class="notes-pane" aria-label="Note editor">
+            <p id="notes-empty" class="empty-state">Select a note on the left, or click New note to start writing.</p>
+            <div id="notes-active" hidden>
+              <div class="notes-pane-head">
+                <div class="notes-pane-identity">
+                  <h3 id="notes-active-title"></h3>
+                  <p id="notes-active-meta" class="field-note machine"></p>
+                </div>
+                <div class="notes-pane-actions">
+                  <span id="notes-save-pill" class="android-pill">Saved</span>
+                  <div class="notes-mode-group" role="group" aria-label="Editor view">
+                    <button id="notes-mode-edit" class="button secondary" type="button" aria-pressed="true">Edit</button>
+                    <button id="notes-mode-preview" class="button secondary" type="button" aria-pressed="false">Preview</button>
+                  </div>
+                  <button id="notes-save-now" class="button secondary control-only" type="button">Save</button>
+                  <button id="notes-copy-link" class="button quiet" type="button">Copy link</button>
+                  <button id="notes-delete" class="button quiet control-only" type="button">Delete</button>
+                  <button id="notes-delete-cancel" class="button quiet control-only" type="button" hidden>Cancel</button>
+                </div>
+              </div>
+              <div id="notes-conflict" class="notes-conflict" role="alert" hidden>
+                <p id="notes-conflict-msg">This note was modified elsewhere. Choose whether to reload the latest file or save your text as a separate copy.</p>
+                <div class="notes-conflict-actions">
+                  <button id="notes-conflict-reload" class="button secondary" type="button">Reload latest</button>
+                  <button id="notes-conflict-copy" class="button primary" type="button">Save mine as copy</button>
+                </div>
+              </div>
+              <label class="visually-hidden" for="notes-editor">Note Markdown content</label>
+              <textarea id="notes-editor" class="notes-editor" spellcheck="true" placeholder="# Heading&#10;&#10;Write in plain Markdown…"></textarea>
+              <article id="notes-preview" class="notes-preview" hidden></article>
+            </div>
+          </section>
+        </div>
       </div>
     </section>
     <section id="panel-artifacts" role="tabpanel" aria-labelledby="tab-artifacts" hidden>

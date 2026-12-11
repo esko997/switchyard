@@ -252,7 +252,7 @@ class AgentsMarkupTests(unittest.TestCase):
         ids = [attrs["id"] for _, attrs in parser.elements if "id" in attrs]
         self.assertEqual(len(ids), len(set(ids)))
         tabs = [attrs["id"] for _, attrs in parser.elements if attrs.get("role") == "tab"]
-        self.assertEqual(tabs, ["tab-workloads", "tab-lan-urls", "tab-hosts", "tab-android", "tab-agents", "tab-artifacts", "tab-playbooks", "tab-access", "tab-migration", "tab-receipts"])
+        self.assertEqual(tabs, ["tab-workloads", "tab-lan-urls", "tab-hosts", "tab-android", "tab-agents", "tab-notes", "tab-artifacts", "tab-playbooks", "tab-access", "tab-migration", "tab-receipts"])
         attributes = {attrs["id"]: attrs for _, attrs in parser.elements if "id" in attrs}
         self.assertEqual(attributes["tab-agents"]["aria-controls"], "panel-agents")
         self.assertEqual(attributes["panel-agents"]["aria-labelledby"], "tab-agents")

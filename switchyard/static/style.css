@@ -708,6 +708,38 @@ input[aria-invalid="true"], select[aria-invalid="true"] { border-color: var(--da
 .android-apk-row { display: grid; grid-template-columns: minmax(12rem, 1.4fr) minmax(8rem, 1fr) 6rem auto; gap: .5rem .85rem; align-items: center; padding: .55rem .75rem; border-top: 1px solid var(--rule); font-size: .9rem; }
 .android-apk-row:first-child { border-top: 0; }
 
+/* Plain-Markdown Notes tab. */
+.notes-new-panel { margin: .75rem 0 1rem; max-width: 38rem; }
+.notes-layout { display: grid; grid-template-columns: minmax(15rem, 21rem) minmax(0, 1fr); gap: 1rem 1.25rem; align-items: start; margin-top: .75rem; }
+.notes-sidebar { min-width: 0; }
+.notes-list { display: grid; gap: .45rem; max-height: 72vh; overflow-y: auto; padding-right: .15rem; }
+.note-item { display: grid; gap: .2rem; width: 100%; text-align: left; padding: .7rem .85rem; background: var(--paper); border: 1px solid var(--rule); border-radius: 4px; }
+.note-item:hover { border-color: var(--rule-strong); }
+.note-item.is-selected { border-color: var(--flag); box-shadow: inset 3px 0 0 var(--flag); background: var(--paper); }
+.note-item-title { font-weight: 700; font-size: 1rem; overflow-wrap: anywhere; color: var(--ink); }
+.note-item-snippet { font-size: .84rem; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.note-item-meta { display: flex; justify-content: space-between; gap: .5rem; font-size: .76rem; color: var(--muted); }
+.notes-pane { min-width: 0; padding: 1rem 1.15rem; background: var(--paper); border: 1px solid var(--rule-strong); border-radius: 4px; }
+.notes-pane-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-start; gap: .6rem 1rem; border-bottom: 1px solid var(--rule); padding-bottom: .75rem; margin-bottom: .75rem; }
+.notes-pane-identity { min-width: 0; }
+.notes-pane-actions { display: flex; flex-wrap: wrap; align-items: center; gap: .45rem; }
+.notes-mode-group { display: inline-flex; gap: .2rem; }
+.notes-mode-group .button[aria-pressed="true"] { border-color: var(--flag); color: var(--flag); background: var(--flag-wash); }
+.notes-conflict { margin-bottom: .75rem; padding: .75rem .9rem; background: var(--caution-wash); border: 1px solid var(--caution); border-radius: 4px; color: var(--ink); }
+.notes-conflict-actions { display: flex; flex-wrap: wrap; gap: .5rem; margin-top: .5rem; }
+.notes-editor { width: 100%; min-height: 58vh; margin-top: 0; padding: .85rem .95rem; font-family: var(--machine); font-size: .95rem; line-height: 1.55; resize: vertical; background: var(--sunk); border: 1px solid var(--rule-strong); border-radius: 4px; }
+.notes-preview { min-height: 58vh; padding: .6rem .4rem; line-height: 1.6; overflow-wrap: anywhere; }
+.notes-preview h1, .notes-preview h2, .notes-preview h3, .notes-preview h4 { margin: 1.1rem 0 .45rem; font-family: var(--display); }
+.notes-preview h1:first-child, .notes-preview h2:first-child, .notes-preview p:first-child { margin-top: 0; }
+.notes-preview p { margin: .55rem 0; max-width: 76ch; }
+.notes-preview ul, .notes-preview ol { margin: .5rem 0 .75rem 1.35rem; padding: 0; }
+.notes-preview li { margin: .25rem 0; }
+.notes-preview blockquote { margin: .65rem 0; padding: .35rem .85rem; border-left: 3px solid var(--flag); background: var(--sunk); color: var(--muted); }
+.notes-preview pre { margin: .65rem 0; padding: .7rem .85rem; background: var(--sunk); border: 1px solid var(--rule); border-radius: 4px; overflow-x: auto; font-family: var(--machine); font-size: .875rem; }
+.notes-preview code { padding: .08rem .3rem; background: var(--sunk); border-radius: 3px; }
+.notes-preview pre code { padding: 0; background: none; }
+.notes-preview hr { border: 0; border-top: 1px solid var(--rule); margin: 1rem 0; }
+
 footer { border-top: 1px solid var(--rule); margin: 2.5rem var(--gutter) 0; padding: 1rem 0 1.75rem; display: flex; flex-wrap: wrap; gap: .4rem 1.5rem; justify-content: space-between; color: var(--muted); font-size: .875rem; }
 footer > span { font: 700 1rem/1.3 var(--display); letter-spacing: .02em; }
 .noscript-message { margin: 1.5rem; padding: 1rem; background: var(--danger-wash); color: var(--danger); border: 1px solid var(--danger); }
@@ -788,6 +820,9 @@ footer > span { font: 700 1rem/1.3 var(--display); letter-spacing: .02em; }
   .android-file-row, .android-apk-row { grid-template-columns: minmax(0, 1fr); gap: .25rem; }
   .android-file-row.is-head { display: none; }
   .android-file-actions { justify-content: flex-start; }
+  .notes-layout { grid-template-columns: minmax(0, 1fr); }
+  .notes-list { max-height: 16rem; }
+  .notes-editor, .notes-preview { min-height: 45vh; }
 }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { scroll-behavior: auto !important; transition: none !important; animation: none !important; }

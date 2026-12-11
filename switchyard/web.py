@@ -38,6 +38,7 @@ from .artifacts import MAX_HTTP_ARTIFACT_BODY_BYTES, response_headers_for
 from .auth import Auth, AuthError, Identity, key_summary
 from .core import Service
 from .leases import LeaseBusy
+from .notes import MAX_HTTP_NOTE_BODY_BYTES, NoteConflictError
 
 MAX_BODY_BYTES = 100 * 1024  # Includes JSON escaping for a 16 KiB script.
 MAX_SMALL_BODY_BYTES = 4096  # Login, enrollment and access decisions.
@@ -71,7 +72,7 @@ _CONTENT_TYPES = {"html": "text/html; charset=utf-8", "js": "text/javascript; ch
                   "png": "image/png", "ico": "image/x-icon"}
 SESSION_COOKIE = {True: "__Host-switchyard-session", False: "switchyard-session"}
 CSRF_HEADER = "X-Switchyard-CSRF"
-AUTHORITIES = ("public", "read", "lease", "quota", "android_node", "operate", "desk", "operator", "self")
+AUTHORITIES = ("public", "read", "notes", "lease", "quota", "android_node", "operate", "desk", "operator", "self")
 
 
 @dataclass(frozen=True)
@@ -178,6 +179,12 @@ ROUTES = (
           body_limit=MAX_SMALL_BODY_BYTES, empty_body=True),
     Route("GET", "/artifacts/{id}", "read", "_r_artifact_view"),
     Route("GET", "/artifacts/{id}/download", "read", "_r_artifact_download"),
+    # Plain-Markdown user notes (read keys may also create/edit/delete notes).
+    Route("GET", "/api/notes", "read", "_r_notes"),
+    Route("GET", "/api/notes/{id}", "read", "_r_note"),
+    Route("POST", "/api/notes", "notes", "_r_note_create", body_limit=MAX_HTTP_NOTE_BODY_BYTES, empty_body=True),
+    Route("POST", "/api/notes/{id}", "notes", "_r_note_update", body_limit=MAX_HTTP_NOTE_BODY_BYTES),
+    Route("POST", "/api/notes/{id}/delete", "notes", "_r_note_delete", body_limit=MAX_SMALL_BODY_BYTES, empty_body=True),
     # Fleet-wide passive AI model quota telemetry.
     Route("GET", "/api/ai-quota", "read", "_r_ai_quota"),
     Route("GET", "/api/ai-quota/{id}", "read", "_r_ai_quota"),
@@ -698,6 +705,8 @@ class _Handler(BaseHTTPRequestHandler):
             return
         if kind == "view":
             raise AuthError(403, "Read-only LAN view")
+        if level == "notes":
+            return
         scope = (identity.key or {}).get("scope")
         if level == "self":
             if kind != "key":
@@ -859,6 +868,83 @@ class _Handler(BaseHTTPRequestHandler):
             raise AuthError(400, str(error)) from None
         except OSError:
             raise AuthError(503, "Artifact store is unavailable") from None
+        self._json(200, result)
+
+    # ---- plain-Markdown user notes -------------------------------------------------------------
+
+    def _r_notes(self, groups: tuple, data: None) -> None:
+        try:
+            result = self.server.service.notes().list()
+        except OSError:
+            raise AuthError(503, "Notes folder is unavailable") from None
+        self._json(200, result)
+
+    def _r_note(self, groups: tuple, data: None) -> None:
+        try:
+            result = self.server.service.notes().get(groups[0])
+        except KeyError:
+            self.send_error(404)
+            return
+        except ValueError as error:
+            raise AuthError(400, str(error)) from None
+        except OSError:
+            raise AuthError(503, "Notes folder is unavailable") from None
+        self._json(200, result)
+
+    def _r_note_create(self, groups: tuple, data: dict[str, Any]) -> None:
+        if not set(data) <= {"title", "slug", "content"}:
+            raise AuthError(400, "Only optional title, slug, and content are accepted")
+        try:
+            result = self.server.service.notes().create(
+                content=data.get("content", ""),
+                title=data.get("title"),
+                slug=data.get("slug"),
+            )
+        except ValueError as error:
+            raise AuthError(400, str(error)) from None
+        except OSError:
+            raise AuthError(503, "Notes folder is unavailable") from None
+        self._json(201, result)
+
+    def _r_note_update(self, groups: tuple, data: dict[str, Any]) -> None:
+        if not {"content"} <= set(data) <= {"content", "expected_revision"}:
+            raise AuthError(400, "content is required (optional expected_revision)")
+        try:
+            result = self.server.service.notes().update(
+                groups[0],
+                data["content"],
+                expected_revision=data.get("expected_revision"),
+            )
+        except KeyError:
+            self.send_error(404)
+            return
+        except NoteConflictError as error:
+            self._json(409, {"error": str(error), "current": error.current})
+            return
+        except ValueError as error:
+            raise AuthError(400, str(error)) from None
+        except OSError:
+            raise AuthError(503, "Notes folder is unavailable") from None
+        self._json(200, result)
+
+    def _r_note_delete(self, groups: tuple, data: dict[str, Any]) -> None:
+        if not set(data) <= {"expected_revision"}:
+            raise AuthError(400, "Only optional expected_revision is accepted")
+        try:
+            result = self.server.service.notes().delete(
+                groups[0],
+                expected_revision=data.get("expected_revision"),
+            )
+        except KeyError:
+            self.send_error(404)
+            return
+        except NoteConflictError as error:
+            self._json(409, {"error": str(error), "current": error.current})
+            return
+        except ValueError as error:
+            raise AuthError(400, str(error)) from None
+        except OSError:
+            raise AuthError(503, "Notes folder is unavailable") from None
         self._json(200, result)
 
     def _serve_artifact(self, artifact_id: str, *, download: bool) -> None:

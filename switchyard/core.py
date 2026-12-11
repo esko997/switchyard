@@ -438,6 +438,11 @@ class Service:
         from .android_nodes import AndroidNodeStore
         return AndroidNodeStore(self._state_dir)
 
+    def notes(self):
+        """Plain-Markdown filesystem notes store (SWITCHYARD_NOTES_DIR or <state_dir>/notes)."""
+        from .notes import NotesStore, resolve_notes_dir
+        return NotesStore(resolve_notes_dir(self._state_dir))
+
     def _deployed_workloads(self) -> list[dict]:
         """Deployed records of the workload store, each with its current deploy journal placement.
 

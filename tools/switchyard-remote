@@ -1708,6 +1708,69 @@ def android_cmd(config, argv):
     return fail(f"unknown android subcommand: {action}")
 
 
+def notes_cmd(config, argv):
+    if not argv or argv[0] in {"-h", "--help"}:
+        return fail("usage: switchyard notes list | show ID [--raw] | new [--title T] [--slug S] [--content C|-] | "
+                    "set ID FILE|- | append ID TEXT|- [--create] | delete ID")
+    action, rest = argv[0], argv[1:]
+    if action == "list":
+        parser("notes list").parse_args(rest)
+        return passthrough(config, [config["switchyard"], "notes", "list"])
+    if action == "show":
+        options = parser("notes show")
+        options.add_argument("note_id")
+        options.add_argument("--raw", action="store_true")
+        args = options.parse_args(rest)
+        remote = [config["switchyard"], "notes", "show", args.note_id]
+        if args.raw:
+            remote.append("--raw")
+        return passthrough(config, remote)
+    if action == "new":
+        options = parser("notes new")
+        options.add_argument("--title")
+        options.add_argument("--slug")
+        options.add_argument("--content")
+        args = options.parse_args(rest)
+        remote = [config["switchyard"], "notes", "new"]
+        if args.title:
+            remote += ["--title", args.title]
+        if args.slug:
+            remote += ["--slug", args.slug]
+        if args.content is not None:
+            raw = sys.stdin.buffer.read() if args.content == "-" else args.content.encode("utf-8")
+            remote += ["--content", "-"]
+            return subprocess.run(ssh_argv(config, remote), input=raw).returncode
+        return passthrough(config, remote)
+    if action == "set":
+        options = parser("notes set")
+        options.add_argument("note_id")
+        options.add_argument("source")
+        options.add_argument("--expected-revision")
+        args = options.parse_args(rest)
+        raw = sys.stdin.buffer.read() if args.source == "-" else Path(args.source).read_bytes()
+        remote = [config["switchyard"], "notes", "set", args.note_id, "-"]
+        if args.expected_revision:
+            remote += ["--expected-revision", args.expected_revision]
+        return subprocess.run(ssh_argv(config, remote), input=raw).returncode
+    if action == "append":
+        options = parser("notes append")
+        options.add_argument("note_id")
+        options.add_argument("text")
+        options.add_argument("--create", action="store_true")
+        args = options.parse_args(rest)
+        raw = sys.stdin.buffer.read() if args.text == "-" else args.text.encode("utf-8")
+        remote = [config["switchyard"], "notes", "append", args.note_id, "-"]
+        if args.create:
+            remote.append("--create")
+        return subprocess.run(ssh_argv(config, remote), input=raw).returncode
+    if action == "delete":
+        options = parser("notes delete")
+        options.add_argument("note_id")
+        args = options.parse_args(rest)
+        return passthrough(config, [config["switchyard"], "notes", "delete", args.note_id])
+    return fail(f"unknown notes subcommand: {action}")
+
+
 HTTP_COMMANDS = {"enroll": enroll, "whoami": whoami, "unenroll": unenroll, "api": api, "http-lease": http_lease}
 
 
@@ -1723,7 +1786,7 @@ def main(argv=None):
             return HTTP_COMMANDS[command](rest)
         except HTTPFailure as error:
             return fail(error.message, error.code)
-    if command not in {"lease", "hosts", "fleet", "definitions", "operations", "artifact", "ai-quota", "compute", "android", "mcp"}:
+    if command not in {"lease", "hosts", "fleet", "definitions", "operations", "artifact", "ai-quota", "compute", "android", "notes", "mcp"}:
         return fail(f"`{command}` is not available from a remote host. This client offers leases (lease run|hold|"
                     "release|renew|status|list), compute (hosts|claim|run|queue|cancel), android (devices|pair|install|push|pull|sync|shell|screenshot), read-only hosts|fleet|definitions|operations, artifact, ai-quota and mcp over SSH, and "
                     "enroll|whoami|api|http-lease|unenroll over HTTPS; run operations, shell and edits on the "
@@ -1739,6 +1802,8 @@ def main(argv=None):
         return compute_cmd(config, rest)
     if command == "android":
         return android_cmd(config, rest)
+    if command == "notes":
+        return notes_cmd(config, rest)
     if command == "mcp":
         if rest:
             return fail("mcp takes no arguments")

@@ -7,7 +7,7 @@ import subprocess
 from pathlib import Path
 import sys
 
-from . import ai_quota, android_fleet, ansible_ops, artifacts, auth, compute, deploy, tokens
+from . import ai_quota, android_fleet, ansible_ops, artifacts, auth, compute, deploy, notes, tokens
 from .android_bridge import BridgeError
 from .android_fleet import AndroidLeaseError
 from .core import Service
@@ -18,6 +18,7 @@ def main():
     parser = argparse.ArgumentParser(description="Switchyard fleet desk and explicit operations")
     parser.add_argument("--catalog", help="Operator-authored catalog JSON (required except lease with installed defaults)")
     parser.add_argument("--state-dir", help="Private local cache directory (shared with web/MCP)")
+    parser.add_argument("--notes-dir", help="Directory for plain-Markdown notes (overrides SWITCHYARD_NOTES_DIR)")
     parser.add_argument("--collectors", help="Operator-owned allowlisted collector configuration")
     parser.add_argument("--operations", help="Operator-owned operations configuration; actions disabled without it")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -147,6 +148,7 @@ def main():
     ai_quota.register_cli(commands)
     compute.register_cli(commands)
     android_fleet.register_cli(commands)
+    notes.register_cli(commands)
     lease = commands.add_parser("lease", help="Attributed canonical device leases for agent commands")
     leases = lease.add_subparsers(dest="lease_command", required=True)
     for action in ("run", "hold", "attach"):
@@ -219,7 +221,7 @@ def main():
         args.operations = args.operations or os.environ.get("SWITCHYARD_OPERATIONS")
     if not args.catalog and not (
         (args.command == "lease" and args.lease_command in {"_holder", "migrate"})
-        or args.command in {"artifact", "ai-quota"}
+        or args.command in {"artifact", "ai-quota", "notes"}
     ):
         parser.error("--catalog is required (lease also accepts SWITCHYARD_CATALOG)")
     if args.command == "monitor" and args.cycles is not None and args.cycles < 1:
@@ -244,6 +246,12 @@ def main():
         if args.command == "ai-quota":
             from .core import state_root
             print(json.dumps(ai_quota.run_cli(args, state_dir=state_root(args.state_dir)), indent=2))
+            return
+        if args.command == "notes":
+            from .core import state_root
+            result = notes.run_cli(args, state_dir=state_root(args.state_dir), notes_dir=args.notes_dir)
+            if result is not None:
+                print(json.dumps(result, indent=2))
             return
         if args.command == "compute":
             service = Service(args.catalog, state_dir=args.state_dir, collectors_path=args.collectors,

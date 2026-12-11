@@ -94,7 +94,7 @@
   let paseoDraft = null;
   let paseoReviewed = null;
   let paseoPending = false;
-  const tabs = ["workloads", "lan-urls", "hosts", "android", "agents", "artifacts", "playbooks", "access", "migration", "receipts"];
+  const tabs = ["workloads", "lan-urls", "hosts", "android", "agents", "notes", "artifacts", "playbooks", "access", "migration", "receipts"];
   const opened = new Set();
   const hostErrors = new Map();
   const staleOwners = new WeakMap();
@@ -384,6 +384,7 @@
       if (!response.ok) {
         const failure = new Error(text(data && data.error, `Request failed (HTTP ${response.status}).`));
         failure.status = response.status;
+        failure.data = data;
         failure.retryAfter = response.headers.get("Retry-After") ?? data?.retry_after_seconds ?? null;
         throw failure;
       }
@@ -444,6 +445,7 @@
     if (currentTab === "artifacts" && !pubArt.data) loadPublishedArtifacts();
     else if (pubArt.data) renderPublishedArtifacts();
     if (currentTab === "android" && !androidWb.data) loadAndroid();
+    if (currentTab === "notes" && !notesState.data) loadNotes();
     window.scrollTo(...scroll);
     if (currentPlan) ui.proposalStatus.textContent = `${proposalSummary} The cache has updated since; run it again to use the latest data.`;
   }
@@ -6164,8 +6166,364 @@
     }
   }
 
+  // --- Plain-Markdown Notes ---
+  const notesUi = {
+    tabCount: byId("notes-tab-count"),
+    count: byId("notes-count"),
+    search: byId("notes-search"),
+    refresh: byId("notes-refresh"),
+    newToggle: byId("notes-new-toggle"),
+    newPanel: byId("notes-new-panel"),
+    newClose: byId("notes-new-close"),
+    newForm: byId("notes-new-form"),
+    newName: byId("notes-new-name"),
+    newSubmit: byId("notes-new-submit"),
+    status: byId("notes-status"),
+    error: byId("notes-error"),
+    list: byId("notes-list"),
+    empty: byId("notes-empty"),
+    active: byId("notes-active"),
+    activeTitle: byId("notes-active-title"),
+    activeMeta: byId("notes-active-meta"),
+    savePill: byId("notes-save-pill"),
+    modeEdit: byId("notes-mode-edit"),
+    modePreview: byId("notes-mode-preview"),
+    saveNow: byId("notes-save-now"),
+    copyLink: byId("notes-copy-link"),
+    del: byId("notes-delete"),
+    delCancel: byId("notes-delete-cancel"),
+    conflict: byId("notes-conflict"),
+    conflictMsg: byId("notes-conflict-msg"),
+    conflictReload: byId("notes-conflict-reload"),
+    conflictCopy: byId("notes-conflict-copy"),
+    editor: byId("notes-editor"),
+    preview: byId("notes-preview"),
+  };
+  const notesState = {
+    data: null,
+    loading: false,
+    selectedId: null,
+    pendingId: null,
+    revision: null,
+    lastSavedContent: "",
+    dirty: false,
+    saving: false,
+    saveTimer: null,
+    mode: "edit",
+    conflictCurrent: null,
+    confirmDelete: false,
+  };
+
+  function setNoteSaveBadge(stateName, label) {
+    notesUi.savePill.textContent = label;
+    notesUi.savePill.className = stateName === "saved" ? "android-pill is-online"
+      : (stateName === "conflict" ? "android-pill is-busy" : "android-pill");
+  }
+
+  function appendMarkdownInline(parent, raw) {
+    const tokenRe = /(\*\*[^*]+\*\*|`[^`]+`|\*[^*]+\*|\[[^\]]+\]\((?:https?:\/\/|#)[^)\s]+\))/g;
+    let last = 0;
+    let match;
+    while ((match = tokenRe.exec(raw)) !== null) {
+      if (match.index > last) parent.append(document.createTextNode(raw.slice(last, match.index)));
+      const tok = match[0];
+      if (tok.startsWith("**") && tok.endsWith("**")) {
+        parent.append(node("strong", tok.slice(2, -2)));
+      } else if (tok.startsWith("`") && tok.endsWith("`")) {
+        parent.append(node("code", tok.slice(1, -1)));
+      } else if (tok.startsWith("*") && tok.endsWith("*")) {
+        parent.append(node("em", tok.slice(1, -1)));
+      } else if (tok.startsWith("[")) {
+        const mid = tok.indexOf("](");
+        const label = tok.slice(1, mid);
+        const href = tok.slice(mid + 2, -1);
+        const a = node("a", label);
+        a.href = href;
+        if (href.startsWith("http")) {
+          a.target = "_blank";
+          a.rel = "noopener noreferrer";
+        }
+        parent.append(a);
+      }
+      last = match.index + tok.length;
+    }
+    if (last < raw.length) parent.append(document.createTextNode(raw.slice(last)));
+  }
+
+  function renderMarkdownPreview(source) {
+    const lines = String(source || "").replace(/\r\n/g, "\n").split("\n");
+    const frag = document.createDocumentFragment();
+    let i = 0;
+    while (i < lines.length) {
+      const line = lines[i];
+      if (!line.trim()) { i += 1; continue; }
+      if (line.trim().startsWith("```")) {
+        const codeLines = [];
+        i += 1;
+        while (i < lines.length && !lines[i].trim().startsWith("```")) {
+          codeLines.push(lines[i]);
+          i += 1;
+        }
+        if (i < lines.length) i += 1;
+        frag.append(group("pre", "", node("code", codeLines.join("\n"))));
+        continue;
+      }
+      const hMatch = line.match(/^(#{1,6})\s+(.*)$/);
+      if (hMatch) {
+        const tag = `h${Math.min(6, hMatch[1].length)}`;
+        const el = document.createElement(tag);
+        appendMarkdownInline(el, hMatch[2].trim());
+        frag.append(el);
+        i += 1;
+        continue;
+      }
+      if (/^(\s*[-*_]\s*){3,}$/.test(line)) {
+        frag.append(document.createElement("hr"));
+        i += 1;
+        continue;
+      }
+      if (line.trimStart().startsWith(">")) {
+        const quoteLines = [];
+        while (i < lines.length && lines[i].trimStart().startsWith(">")) {
+          quoteLines.push(lines[i].replace(/^\s*>\s?/, ""));
+          i += 1;
+        }
+        const bq = document.createElement("blockquote");
+        const p = document.createElement("p");
+        appendMarkdownInline(p, quoteLines.join(" "));
+        bq.append(p);
+        frag.append(bq);
+        continue;
+      }
+      if (/^\s*[-*+]\s+/.test(line)) {
+        const ul = document.createElement("ul");
+        while (i < lines.length && /^\s*[-*+]\s+/.test(lines[i])) {
+          const li = document.createElement("li");
+          appendMarkdownInline(li, lines[i].replace(/^\s*[-*+]\s+/, ""));
+          ul.append(li);
+          i += 1;
+        }
+        frag.append(ul);
+        continue;
+      }
+      if (/^\s*\d+\.\s+/.test(line)) {
+        const ol = document.createElement("ol");
+        while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
+          const li = document.createElement("li");
+          appendMarkdownInline(li, lines[i].replace(/^\s*\d+\.\s+/, ""));
+          ol.append(li);
+          i += 1;
+        }
+        frag.append(ol);
+        continue;
+      }
+      const paraLines = [];
+      while (
+        i < lines.length
+        && lines[i].trim()
+        && !lines[i].trim().startsWith("```")
+        && !/^#{1,6}\s+/.test(lines[i])
+        && !lines[i].trimStart().startsWith(">")
+        && !/^\s*[-*+]\s+/.test(lines[i])
+        && !/^\s*\d+\.\s+/.test(lines[i])
+      ) {
+        paraLines.push(lines[i]);
+        i += 1;
+      }
+      const p = document.createElement("p");
+      appendMarkdownInline(p, paraLines.join(" "));
+      frag.append(p);
+    }
+    if (!frag.childNodes.length) frag.append(empty("Empty note."));
+    notesUi.preview.replaceChildren(frag);
+  }
+
+  function setNotesMode(mode) {
+    notesState.mode = mode;
+    const isEdit = mode === "edit";
+    notesUi.modeEdit.setAttribute("aria-pressed", String(isEdit));
+    notesUi.modePreview.setAttribute("aria-pressed", String(!isEdit));
+    notesUi.editor.hidden = !isEdit;
+    notesUi.preview.hidden = isEdit;
+    if (!isEdit) renderMarkdownPreview(notesUi.editor.value);
+  }
+
+  function renderNotesList() {
+    const all = array(notesState.data?.notes);
+    const query = notesUi.search.value.trim().toLocaleLowerCase();
+    const filtered = query
+      ? all.filter((item) => `${item.title} ${item.id} ${item.snippet || ""}`.toLocaleLowerCase().includes(query))
+      : all;
+    notesUi.count.textContent = all.length ? `${filtered.length}${filtered.length !== all.length ? ` of ${all.length}` : ""} note${all.length === 1 ? "" : "s"}` : "No notes";
+    notesUi.tabCount.textContent = all.length ? String(all.length) : "";
+    notesUi.tabCount.hidden = !all.length;
+    if (!filtered.length) {
+      notesUi.list.replaceChildren(empty(all.length ? "No notes match that filter." : "No notes yet. Click New note to create one."));
+      return;
+    }
+    notesUi.list.replaceChildren(...filtered.map((item) => {
+      const selected = item.id === notesState.selectedId;
+      const btn = node("button", undefined, `note-item${selected ? " is-selected" : ""}`);
+      btn.type = "button";
+      btn.append(
+        node("span", text(item.title, item.id), "note-item-title"),
+        item.snippet ? node("span", item.snippet, "note-item-snippet") : null,
+        group("span", "note-item-meta",
+          node("span", item.filename, "machine"),
+          node("span", ageLabel(ageSeconds(item.updated_at))),
+        ),
+      );
+      btn.addEventListener("click", () => selectNote(item.id));
+      return btn;
+    }));
+  }
+
+  function showActiveNote(note) {
+    notesState.selectedId = note.id;
+    notesState.revision = note.revision;
+    notesState.lastSavedContent = note.content;
+    notesState.dirty = false;
+    notesState.conflictCurrent = null;
+    notesState.confirmDelete = false;
+    notesUi.conflict.hidden = true;
+    notesUi.del.textContent = "Delete";
+    notesUi.del.className = "button quiet control-only";
+    notesUi.delCancel.hidden = true;
+    notesUi.activeTitle.textContent = text(note.title, note.id);
+    notesUi.activeMeta.textContent = `${note.filename} · ${bytes(note.size_bytes)} · updated ${timestamp(note.updated_at)}`;
+    notesUi.editor.value = note.content;
+    notesUi.empty.hidden = true;
+    notesUi.active.hidden = false;
+    setNoteSaveBadge("saved", "Saved");
+    if (notesState.mode === "preview") renderMarkdownPreview(note.content);
+    if (currentTab === "notes") window.history.replaceState(null, "", `#notes/${encodeURIComponent(note.id)}`);
+    renderNotesList();
+  }
+
+  async function selectNote(noteId) {
+    if (notesState.selectedId && notesState.selectedId !== noteId && notesState.dirty && !notesState.conflictCurrent) {
+      await flushNoteSave(false);
+    }
+    error(notesUi.error, "");
+    try {
+      const note = await api(`/api/notes/${encodeURIComponent(noteId)}`);
+      showActiveNote(note);
+    } catch (cause) {
+      error(notesUi.error, cause.message);
+    }
+  }
+
+  function scheduleNoteAutosave() {
+    if (notesState.saveTimer) {
+      window.clearTimeout(notesState.saveTimer);
+      notesState.saveTimer = null;
+    }
+    if (!notesState.selectedId || !notesState.dirty || notesState.conflictCurrent || document.documentElement.classList.contains("is-view-only")) return;
+    notesState.saveTimer = window.setTimeout(() => {
+      notesState.saveTimer = null;
+      flushNoteSave(false);
+    }, 1000);
+  }
+
+  async function flushNoteSave(keepalive = false) {
+    if (notesState.saveTimer) {
+      window.clearTimeout(notesState.saveTimer);
+      notesState.saveTimer = null;
+    }
+    if (!notesState.selectedId || !notesState.dirty || notesState.saving || notesState.conflictCurrent) return;
+    const noteId = notesState.selectedId;
+    const content = notesUi.editor.value;
+    if (content === notesState.lastSavedContent) {
+      notesState.dirty = false;
+      setNoteSaveBadge("saved", "Saved");
+      return;
+    }
+    if (keepalive) {
+      const headers = { "Content-Type": "application/json", Accept: "application/json" };
+      if (typeof auth?.csrf_token === "string" && auth.csrf_token) headers["X-Switchyard-CSRF"] = auth.csrf_token;
+      try {
+        fetch(`/api/notes/${encodeURIComponent(noteId)}`, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ content, expected_revision: notesState.revision }),
+          keepalive: true,
+          cache: "no-store",
+        });
+      } catch (cause) { /* best-effort on unload */ }
+      return;
+    }
+    notesState.saving = true;
+    setNoteSaveBadge("saving", "Saving…");
+    error(notesUi.error, "");
+    try {
+      const updated = await api(`/api/notes/${encodeURIComponent(noteId)}`, {
+        content,
+        expected_revision: notesState.revision,
+      });
+      if (notesState.selectedId === noteId) {
+        notesState.revision = updated.revision;
+        notesState.lastSavedContent = content;
+        notesUi.activeTitle.textContent = text(updated.title, updated.id);
+        notesUi.activeMeta.textContent = `${updated.filename} · ${bytes(updated.size_bytes)} · updated ${timestamp(updated.updated_at)}`;
+        if (notesUi.editor.value === content) {
+          notesState.dirty = false;
+          setNoteSaveBadge("saved", "Saved");
+        } else {
+          notesState.dirty = true;
+          setNoteSaveBadge("unsaved", "Unsaved");
+          scheduleNoteAutosave();
+        }
+      }
+      // Update cached sidebar summary in place without losing focus
+      if (notesState.data && Array.isArray(notesState.data.notes)) {
+        const rest = notesState.data.notes.filter((n) => n.id !== updated.id);
+        notesState.data.notes = [updated, ...rest];
+        renderNotesList();
+      }
+    } catch (cause) {
+      if (cause.status === 409 && cause.data?.current) {
+        notesState.conflictCurrent = cause.data.current;
+        notesUi.conflictMsg.textContent = `This note was modified elsewhere (${timestamp(cause.data.current.updated_at)}). Reload the latest file or save your edits as a separate copy.`;
+        notesUi.conflict.hidden = false;
+        setNoteSaveBadge("conflict", "Conflict");
+      } else {
+        error(notesUi.error, cause.message);
+        setNoteSaveBadge("conflict", "Save failed");
+      }
+    } finally {
+      notesState.saving = false;
+    }
+  }
+
+  async function loadNotes(announce = false) {
+    if (notesState.loading || signedOut) return;
+    notesState.loading = true;
+    notesUi.refresh.disabled = true;
+    error(notesUi.error, "");
+    if (announce) notesUi.status.textContent = "Reloading notes…";
+    try {
+      const data = await api("/api/notes");
+      notesState.data = data;
+      renderNotesList();
+      if (announce) notesUi.status.textContent = `Loaded ${array(data.notes).length} note(s).`;
+      const targetId = notesState.pendingId || notesState.selectedId;
+      notesState.pendingId = null;
+      if (targetId && array(data.notes).some((n) => n.id === targetId)) {
+        if (!notesState.dirty) await selectNote(targetId);
+      } else if (!notesState.selectedId && array(data.notes).length) {
+        await selectNote(data.notes[0].id);
+      }
+    } catch (cause) {
+      error(notesUi.error, cause.message);
+      if (!notesState.data) notesUi.list.replaceChildren(empty("Could not load notes."));
+    } finally {
+      notesState.loading = false;
+      notesUi.refresh.disabled = false;
+    }
+  }
+
   // --- Views ---
-  const TAB_TITLES = { workloads: "Workloads", "lan-urls": "LAN URLs", hosts: "Hosts", android: "Android", agents: "Agents", artifacts: "Artifacts", playbooks: "Playbooks", access: "Access", migration: "Cold migration", receipts: "Audit log" };
+  const TAB_TITLES = { workloads: "Workloads", "lan-urls": "LAN URLs", hosts: "Hosts", android: "Android", agents: "Agents", notes: "Notes", artifacts: "Artifacts", playbooks: "Playbooks", access: "Access", migration: "Cold migration", receipts: "Audit log" };
   let currentTab = "workloads";
   function selectTab(name, focus = false) {
     tabs.forEach((tab) => {
@@ -6191,6 +6549,7 @@
     // LAN URLs are read each time their tab is shown, never before.
     if (name === "lan-urls" && fleet) loadLanUrls(); else scheduleLanPoll();
     if (name === "agents" && fleet) loadAiQuota();
+    if (name === "notes" && fleet) loadNotes(); else if (notesState.dirty) flushNoteSave(false);
     if (name === "artifacts" && fleet) loadPublishedArtifacts();
     if (name === "android" && fleet) loadAndroid(); else stopAndroidAutoFrame();
   }
@@ -6198,7 +6557,7 @@
   document.addEventListener("keydown", (event) => {
     const active = document.activeElement;
     if (event.key !== "/" || event.ctrlKey || event.metaKey || event.altKey || /^(INPUT|TEXTAREA|SELECT)$/.test(active?.tagName || "")) return;
-    const field = { workloads: ui.definedSearch, "lan-urls": lanUi.search, hosts: ui.hostSearch, artifacts: pubArtUi.search }[currentTab];
+    const field = { workloads: ui.definedSearch, "lan-urls": lanUi.search, hosts: ui.hostSearch, notes: notesUi.search, artifacts: pubArtUi.search }[currentTab];
     if (!field) return;
     event.preventDefault();
     field.focus();
@@ -6231,6 +6590,9 @@
     }
     if (name === "artifacts" && rest.length) {
       try { pubArt.pendingId = decodeURIComponent(rest.join("/")); } catch (cause) { pubArt.pendingId = null; }
+    }
+    if (name === "notes" && rest.length) {
+      try { notesState.pendingId = decodeURIComponent(rest.join("/")); } catch (cause) { notesState.pendingId = null; }
     }
     selectTab(name);
   };
@@ -6267,6 +6629,110 @@
   pubArtUi.project.addEventListener("change", renderPublishedArtifacts);
   pubArtUi.close.addEventListener("click", () => closeArtifactPreview(true));
   pubArtUi.copy.addEventListener("click", () => { if (pubArt.selected) copyArtifactLink(pubArt.selected, pubArtUi.previewStatus); });
+  notesUi.search.addEventListener("input", renderNotesList);
+  notesUi.refresh.addEventListener("click", () => loadNotes(true));
+  notesUi.newToggle.addEventListener("click", () => {
+    notesUi.newPanel.hidden = !notesUi.newPanel.hidden;
+    if (!notesUi.newPanel.hidden) notesUi.newName.focus();
+  });
+  notesUi.newClose.addEventListener("click", () => { notesUi.newPanel.hidden = true; });
+  notesUi.newForm.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    if (notesState.dirty && !notesState.conflictCurrent) await flushNoteSave(false);
+    const title = notesUi.newName.value.trim();
+    notesUi.newSubmit.disabled = true;
+    error(notesUi.error, "");
+    try {
+      const created = await api("/api/notes", title ? { title } : {});
+      notesUi.newForm.reset();
+      notesUi.newPanel.hidden = true;
+      setNotesMode("edit");
+      if (!notesState.data) notesState.data = { notes: [] };
+      notesState.data.notes = [created, ...array(notesState.data.notes).filter((n) => n.id !== created.id)];
+      showActiveNote(created);
+      notesUi.editor.focus();
+      notesUi.status.textContent = `Created ${created.filename}.`;
+    } catch (cause) {
+      error(notesUi.error, cause.message);
+    } finally {
+      notesUi.newSubmit.disabled = false;
+    }
+  });
+  notesUi.modeEdit.addEventListener("click", () => setNotesMode("edit"));
+  notesUi.modePreview.addEventListener("click", () => setNotesMode("preview"));
+  notesUi.editor.addEventListener("input", () => {
+    if (!notesState.selectedId) return;
+    notesState.dirty = notesUi.editor.value !== notesState.lastSavedContent;
+    if (notesState.conflictCurrent) return;
+    setNoteSaveBadge(notesState.dirty ? "unsaved" : "saved", notesState.dirty ? "Unsaved" : "Saved");
+    if (notesState.dirty) scheduleNoteAutosave();
+  });
+  notesUi.editor.addEventListener("blur", () => { if (notesState.dirty && !notesState.conflictCurrent) flushNoteSave(false); });
+  notesUi.editor.addEventListener("keydown", (event) => {
+    if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "s") {
+      event.preventDefault();
+      flushNoteSave(false);
+    }
+  });
+  notesUi.saveNow.addEventListener("click", () => flushNoteSave(false));
+  notesUi.copyLink.addEventListener("click", async () => {
+    if (!notesState.selectedId) return;
+    const url = `${window.location.origin}/#notes/${encodeURIComponent(notesState.selectedId)}`;
+    try {
+      await navigator.clipboard.writeText(url);
+      notesUi.status.textContent = `Copied link to ${notesState.selectedId}.`;
+    } catch (cause) {
+      notesUi.status.textContent = url;
+    }
+  });
+  notesUi.conflictReload.addEventListener("click", () => {
+    if (notesState.conflictCurrent) showActiveNote(notesState.conflictCurrent);
+  });
+  notesUi.conflictCopy.addEventListener("click", async () => {
+    if (!notesState.selectedId) return;
+    const content = notesUi.editor.value;
+    try {
+      const created = await api("/api/notes", {
+        title: `${notesUi.activeTitle.textContent || notesState.selectedId} (copy)`,
+        content,
+      });
+      if (!notesState.data) notesState.data = { notes: [] };
+      notesState.data.notes = [created, ...array(notesState.data.notes)];
+      showActiveNote(created);
+      notesUi.status.textContent = `Saved your edits as ${created.filename}.`;
+    } catch (cause) {
+      error(notesUi.error, cause.message);
+    }
+  });
+  notesUi.del.addEventListener("click", async () => {
+    if (!notesState.selectedId) return;
+    if (!notesState.confirmDelete) {
+      notesState.confirmDelete = true;
+      notesUi.del.textContent = "Confirm delete";
+      notesUi.del.className = "button primary control-only";
+      notesUi.delCancel.hidden = false;
+      return;
+    }
+    const id = notesState.selectedId;
+    try {
+      await api(`/api/notes/${encodeURIComponent(id)}/delete`, {});
+      notesState.selectedId = null;
+      notesState.dirty = false;
+      notesState.confirmDelete = false;
+      notesUi.active.hidden = true;
+      notesUi.empty.hidden = false;
+      notesUi.status.textContent = `Deleted ${id}.md.`;
+      await loadNotes(false);
+    } catch (cause) {
+      error(notesUi.error, cause.message);
+    }
+  });
+  notesUi.delCancel.addEventListener("click", () => {
+    notesState.confirmDelete = false;
+    notesUi.del.textContent = "Delete";
+    notesUi.del.className = "button quiet control-only";
+    notesUi.delCancel.hidden = true;
+  });
   androidUi.refresh.addEventListener("click", () => loadAndroid(true));
   androidUi.pairToggle.addEventListener("click", () => {
     androidUi.pairPanel.hidden = !androidUi.pairPanel.hidden;
@@ -6642,7 +7108,7 @@
       if (host) updateObserveButton(button, host);
     });
   }, 1000);
-  window.addEventListener("pagehide", () => { pageClosed = true; pauseStream(); stopAccessPoll(); stopAndroidAutoFrame(); releaseAndroidLease(true); window.clearTimeout(pb.timer); pb.timer = null; window.clearTimeout(lan.timer); lan.timer = null; });
+  window.addEventListener("pagehide", () => { pageClosed = true; pauseStream(); stopAccessPoll(); stopAndroidAutoFrame(); releaseAndroidLease(true); flushNoteSave(true); window.clearTimeout(pb.timer); pb.timer = null; window.clearTimeout(lan.timer); lan.timer = null; });
   // Only a page restored from the back-forward cache needs restarting; a fresh load starts in boot().
   window.addEventListener("pageshow", (event) => { if (!event.persisted) return; pageClosed = false; startStream(); scheduleAccessPoll(); schedulePlaybookPoll(); scheduleLanPoll(); });
   boot();

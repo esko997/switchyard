@@ -10,7 +10,7 @@ Usage:
       --state-dir DIR --host-holder FILE [--ledger-dir LEGACY_DIR] [--home DIR]
       [--collectors FILE] [--operations FILE] [--sdk DIR]
       [--ssh-dir DIR | --known-hosts FILE] [--ssh-agent SOCKET]
-      [--playbook-repo DIR ...] [--name NAME] -- COMMAND [ARGS...]
+      [--playbook-repo DIR ...] [--notes-dir DIR] [--name NAME] -- COMMAND [ARGS...]
 
 All integrated paths are existing canonical host paths, mounted at the same path.
 Relative catalog/collector/operation filenames are relative to --config-dir.
@@ -33,6 +33,7 @@ collectors=
 operations=
 state_dir=
 ledger_dir=
+notes_dir=
 host_holder=
 home_dir=${HOME:?HOME is required}
 sdk=
@@ -44,7 +45,7 @@ while [[ $# -gt 0 ]]; do
     case $1 in
         --help|-h) usage; exit 0 ;;
         --) shift; break ;;
-        --image|--port|--name|--config-dir|--catalog|--collectors|--operations|--state-dir|--ledger-dir|--host-holder|--home|--sdk|--ssh-dir|--known-hosts|--ssh-agent|--playbook-repo)
+        --image|--port|--name|--config-dir|--catalog|--collectors|--operations|--state-dir|--ledger-dir|--notes-dir|--host-holder|--home|--sdk|--ssh-dir|--known-hosts|--ssh-agent|--playbook-repo)
             [[ $# -ge 2 && -n $2 ]] || die "$1 needs a value"
             option=$1
             value=$2
@@ -59,6 +60,7 @@ while [[ $# -gt 0 ]]; do
                 --operations) operations=$value ;;
                 --state-dir) state_dir=$value ;;
                 --ledger-dir) ledger_dir=$value ;;
+                --notes-dir) notes_dir=$value ;;
                 --host-holder) host_holder=$value ;;
                 --home) home_dir=$value ;;
                 --sdk) sdk=$value ;;
@@ -105,7 +107,7 @@ run=(podman --remote=false run --rm --pull=never --stop-timeout=50 --userns=keep
 
 if [[ $mode == demo ]]; then
     [[ $# == 0 ]] || die 'demo takes no Switchyard command arguments'
-    [[ -z $config_dir && -z $catalog && -z $collectors && -z $operations && -z $state_dir && -z $ledger_dir && -z $host_holder && -z $sdk && -z $ssh_dir && -z $known_hosts && -z $ssh_agent && ${#repos[@]} == 0 ]] || die 'host mounts are integrated-only'
+    [[ -z $config_dir && -z $catalog && -z $collectors && -z $operations && -z $state_dir && -z $ledger_dir && -z $notes_dir && -z $host_holder && -z $sdk && -z $ssh_dir && -z $known_hosts && -z $ssh_agent && ${#repos[@]} == 0 ]] || die 'host mounts are integrated-only'
     [[ $port =~ ^[0-9]{1,5}$ ]] && (( 10#$port >= 1024 && 10#$port <= 65535 )) || die 'demo port must be 1024..65535'
     home_dir=/run/switchyard-demo
     # slirp4netns gives the guest 10.0.2.100; only the host loopback is published.
@@ -119,6 +121,7 @@ else
     config_dir=$(directory "$config_dir")
     state_dir=$(directory "$state_dir")
     [[ -z $ledger_dir ]] || ledger_dir=$(directory "$ledger_dir")
+    [[ -z $notes_dir ]] || notes_dir=$(directory "$notes_dir")
     home_dir=$(directory "$home_dir")
     host_holder=$(file "$host_holder")
     [[ -x $host_holder ]] || die "host helper is not executable: $host_holder"
@@ -133,6 +136,7 @@ else
         --env "XDG_RUNTIME_DIR=$runtime_dir"
         --env "DBUS_SESSION_BUS_ADDRESS=unix:path=$runtime_dir/bus")
     [[ -z $ledger_dir ]] || run+=(--env "SWITCHYARD_LEDGER_DIR=$ledger_dir")
+    [[ -z $notes_dir ]] || run+=(--env "SWITCHYARD_NOTES_DIR=$notes_dir")
     [[ ! -v SWITCHYARD_EXTERNAL_LEASE_HOSTS ]] || run+=(--env SWITCHYARD_EXTERNAL_LEASE_HOSTS)
     args=(--catalog "$catalog" --state-dir "$state_dir")
     if [[ -n $collectors ]]; then
@@ -155,6 +159,7 @@ if [[ $mode == integrated ]]; then
     bind "$config_dir" ro
     bind "$state_dir"
     [[ -z $ledger_dir || $ledger_dir == "$state_dir" ]] || bind "$ledger_dir" ro
+    [[ -z $notes_dir || $notes_dir == "$state_dir" ]] || bind "$notes_dir"
     bind "$runtime_dir/bus" ro
     bind "$runtime_dir/systemd/private" ro
     if [[ -n $sdk ]]; then
