@@ -615,6 +615,153 @@ def discover_paseo(*, deadline):
     return result, coverage
 
 
+def _lilac_str(value, limit=256):
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip()
+    if not cleaned or any(ord(c) < 32 or 127 <= ord(c) <= 159 for c in cleaned):
+        return None
+    return cleaned[:limit]
+
+
+def _lilac_int(value, minimum=None, maximum=None):
+    if type(value) is not int:
+        return None
+    if minimum is not None and value < minimum:
+        return None
+    if maximum is not None and value > maximum:
+        return None
+    return value
+
+
+def _lilac_host_ip(cidr_or_ip):
+    text_val = _lilac_str(cidr_or_ip, limit=128)
+    if not text_val or text_val.upper() == "NO IP":
+        return None
+    raw = text_val.split("/", 1)[0]
+    try:
+        addr = ipaddress.ip_address(raw)
+        if addr.is_loopback or addr.is_unspecified:
+            return None
+        return str(addr)
+    except ValueError:
+        return None
+
+
+def _normalize_lilac_payload(payload, *, http_port=None):
+    if not isinstance(payload, dict) or payload.get("schema_version") != 1:
+        return None
+    os_info = payload.get("os")
+    if not isinstance(os_info, dict):
+        return None
+    running_os = _lilac_str(os_info.get("running"))
+    if not running_os:
+        return None
+    net = payload.get("network") if isinstance(payload.get("network"), dict) else {}
+    sys_info = payload.get("system") if isinstance(payload.get("system"), dict) else {}
+    ups_raw = sys_info.get("ups") if isinstance(sys_info.get("ups"), dict) else None
+    ups = None
+    if ups_raw is not None:
+        ac = ups_raw.get("ac_online") if isinstance(ups_raw.get("ac_online"), bool) else None
+        bat = _lilac_int(ups_raw.get("battery_percent"), 0, 100)
+        st = _lilac_str(ups_raw.get("status"), limit=64)
+        if ac is not None or bat is not None or st is not None:
+            ups = {"ac_online": ac, "battery_percent": bat, "status": st}
+    trial_raw = os_info.get("trial") if isinstance(os_info.get("trial"), dict) else None
+    trial = None
+    if trial_raw is not None and _lilac_str(trial_raw.get("id")):
+        trial = {
+            "id": _lilac_str(trial_raw.get("id")),
+            "release_id": _lilac_str(trial_raw.get("release_id")),
+            "previous": _lilac_str(trial_raw.get("previous")),
+            "healthy": trial_raw.get("healthy") if isinstance(trial_raw.get("healthy"), bool) else None,
+            "elapsed_seconds": _lilac_int(trial_raw.get("elapsed_seconds"), 0) or 0,
+            "required_seconds": _lilac_int(trial_raw.get("required_seconds"), 0) or 30,
+        }
+    services = []
+    raw_services = payload.get("services") if isinstance(payload.get("services"), list) else []
+    for svc in raw_services[:64]:
+        if not isinstance(svc, dict):
+            continue
+        name = _lilac_str(svc.get("name"), limit=128)
+        state = _lilac_str(svc.get("state"), limit=32)
+        if not name or not state:
+            continue
+        services.append({
+            "name": name,
+            "state": state,
+            "pid": _lilac_int(svc.get("pid"), 0),
+            "restarts": _lilac_int(svc.get("restarts"), 0) or 0,
+        })
+    containers = payload.get("containers") if isinstance(payload.get("containers"), list) else []
+    lan_ip = _lilac_str(net.get("lan_ip"), limit=64)
+    tailscale_ip = _lilac_str(net.get("tailscale_ip"), limit=64)
+    status_url = None
+    if http_port:
+        host_ip = _lilac_host_ip(lan_ip) or _lilac_host_ip(tailscale_ip)
+        if host_ip:
+            bracket = f"[{host_ip}]" if ":" in host_ip else host_ip
+            status_url = f"http://{bracket}:{http_port}/"
+    return {
+        "profile": _lilac_str(os_info.get("profile"), limit=64),
+        "running_os": running_os,
+        "active_os": _lilac_str(os_info.get("active")),
+        "known_good_os": _lilac_str(os_info.get("known_good")),
+        "baseline_id": _lilac_str(os_info.get("baseline_id")),
+        "notice": _lilac_str(os_info.get("notice"), limit=512),
+        "trial": trial,
+        "lan_ip": lan_ip,
+        "tailscale_ip": tailscale_ip,
+        "wifi_ssid": _lilac_str(net.get("wifi_ssid"), limit=128),
+        "wifi_rssi_dbm": _lilac_int(net.get("wifi_rssi_dbm"), -120, 0),
+        "ntp": _lilac_str(net.get("ntp"), limit=128),
+        "temp_c": _lilac_int(sys_info.get("temp_c"), -40, 150),
+        "ups": ups,
+        "services": services,
+        "containers_count": len(containers),
+        "status_url": status_url,
+    }
+
+
+def observe_lilac(*, deadline, http_port=8089, ctl_path="/usr/local/bin/lilac-ctl", manifest_path="/etc/lilac/services.lisp"):
+    """Read-only probe for LILAC OS hosts via local status HTTP JSON or `lilac-ctl status-display --json --once`."""
+    if not (os.path.exists(ctl_path) or os.path.exists(manifest_path)):
+        return None, None
+    remaining = deadline - time.monotonic()
+    if remaining <= 0.2:
+        return None, {"scope": "lilac", "status": "unavailable", "message": "LILAC probe deadline reached"}
+    # 1. Prefer the zero-subprocess cached local read-only HTTP status endpoint
+    if http_port:
+        try:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            req = urllib.request.Request(f"http://127.0.0.1:{http_port}/status.json", headers={"Accept": "application/json"})
+            with opener.open(req, timeout=min(1.5, remaining)) as resp:
+                raw = resp.read(65537)
+            if len(raw) <= 65536:
+                parsed = json.loads(raw.decode("utf-8"))
+                normalized = _normalize_lilac_payload(parsed, http_port=http_port)
+                if normalized is not None:
+                    return normalized, {"scope": "lilac", "status": "complete", "message": "Read-only LILAC status endpoint"}
+        except (OSError, ValueError, UnicodeError, urllib.error.URLError):
+            pass
+    # 2. Fallback to single-shot CLI JSON (e.g., hosts without /dev/fb0 HTTP listener)
+    remaining = deadline - time.monotonic()
+    if remaining > 0.3 and os.path.isfile(ctl_path) and os.access(ctl_path, os.X_OK):
+        try:
+            proc = subprocess.run(
+                [ctl_path, "status-display", "--json", "--once"],
+                capture_output=True, text=True, timeout=min(2.5, remaining), check=False,
+            )
+            if proc.returncode == 0 and proc.stdout and len(proc.stdout.encode("utf-8")) <= 65536:
+                parsed = json.loads(proc.stdout)
+                normalized = _normalize_lilac_payload(parsed, http_port=None)
+                if normalized is not None:
+                    return normalized, {"scope": "lilac", "status": "complete", "message": "Read-only LILAC CLI status"}
+        except (OSError, ValueError, UnicodeError, subprocess.SubprocessError):
+            pass
+    return None, {"scope": "lilac", "status": "unavailable", "message": "LILAC status endpoint unavailable"}
+
+
 def observe(config):
     probe_deadline = time.monotonic() + (19.5 if config.get("paseo", {}).get("cli") else 11.5)
     mode = config.get("mode", "full")
@@ -698,6 +845,11 @@ def observe(config):
         snapshot["utilities"] = utilities()
         snapshot["coverage"].append({"scope": "utilities", "status": "complete",
                                      "message": "Read-only build utility probe"})
+        lilac_data, lilac_cov = observe_lilac(deadline=probe_deadline)
+        if lilac_cov is not None:
+            if lilac_data is not None:
+                snapshot["lilac"] = lilac_data
+            snapshot["coverage"].append(lilac_cov)
     return snapshot
 
 

@@ -742,6 +742,60 @@
     if (host.observation?.snapshot) body.prepend(resourceAge(host.observation.snapshot, "paseo"));
     return disclosure(`paseo:${host.id}`, paseoSummary(paseo), body);
   }
+  function lilacUpsText(ups) {
+    if (!ups) return "Unavailable";
+    const src = ups.ac_online === true ? "AC" : ups.ac_online === false ? "Battery" : "Unknown";
+    const pct = number(ups.battery_percent) ? ` ${ups.battery_percent}%` : "";
+    const st = ups.status ? ` (${ups.status})` : "";
+    return `${src}${pct}${st}`;
+  }
+  function lilacDetail(host, snapshot) {
+    const lilac = snapshot.lilac;
+    const section = node("div", undefined, "record-body");
+    section.append(resourceHeading(snapshot, "LILAC OS", "lilac"));
+    const services = array(lilac.services);
+    const upCount = services.filter((s) => s.state === "running").length;
+    const rows = [
+      ["Profile", text(lilac.profile, "Unknown")],
+      ["Running generation", text(lilac.running_os)],
+      ["Known-good generation", text(lilac.known_good_os, "Not reported")],
+      ["Stock baseline", text(lilac.baseline_id, "Not reported")],
+    ];
+    if (lilac.trial) {
+      rows.push(["Update trial", `${text(lilac.trial.id)} (${lilac.trial.elapsed_seconds}/${lilac.trial.required_seconds} s, healthy: ${lilac.trial.healthy === true ? "yes" : lilac.trial.healthy === false ? "no" : "unknown"})`]);
+    }
+    if (lilac.notice) rows.push(["Status notice", text(lilac.notice)]);
+    rows.push(
+      ["Tailscale address", text(lilac.tailscale_ip, "Not connected")],
+      ["Wi-Fi", lilac.wifi_ssid ? `${lilac.wifi_ssid}${number(lilac.wifi_rssi_dbm) ? ` (${lilac.wifi_rssi_dbm} dBm)` : ""}` : "Not connected"],
+      ["NTP", text(lilac.ntp, "Unavailable")],
+      ["CPU temperature", number(lilac.temp_c) ? `${lilac.temp_c} °C` : "Unavailable"],
+      ["Power / Mini-UPS", lilacUpsText(lilac.ups)],
+      ["Podman containers", String(number(lilac.containers_count) ? lilac.containers_count : 0)],
+    );
+    if (typeof lilac.status_url === "string" && /^https?:\/\//i.test(lilac.status_url)) {
+      const link = node("a", lilac.status_url, "row-link");
+      link.href = lilac.status_url;
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      rows.push(["Read-only status page", link]);
+    }
+    section.append(metadata(rows));
+    if (services.length) {
+      const svcTable = table(
+        ["Service", "State", "PID", "Restarts"],
+        services.map((svc) => [
+          text(svc.name),
+          node("span", text(svc.state), svc.state === "running" ? "badge" : "badge caution"),
+          number(svc.pid) ? String(svc.pid) : "—",
+          String(number(svc.restarts) ? svc.restarts : 0),
+        ]),
+        "LILAC init services",
+      );
+      section.append(disclosure(`lilac-services:${host.id}`, `LILAC services: ${upCount} of ${services.length} running`, svcTable));
+    }
+    return section;
+  }
   function hostDetail(host) {
     const snapshot = host.observation?.snapshot;
     const attempt = host.observation?.last_attempt;
@@ -790,6 +844,7 @@
       if (host.notes) body.append(node("p", host.notes, "section-note"));
       return body;
     }
+    if (snapshot.lilac) body.append(lilacDetail(host, snapshot));
     body.append(resourceHeading(snapshot, "CPU", "cpu"));
     body.append(metadata([
       ["CPU model", text(snapshot.cpu?.model)], ["Load average (1 min)", number(snapshot.cpu?.load_1m) ? snapshot.cpu.load_1m : "Unknown"],
@@ -837,6 +892,9 @@
       group("h3", "row-name", lamp(aspect, { run: "Reporting", transit: "Check running or deferred", fail: "Last check failed", dark: "No data" }[aspect]), node("span", hostLabel(host))),
       group("span", "row-sub", node("span", text(host.name, host.id)), hostLabel(host) !== host.id && node("span", text(host.id), "machine"),
         node("span", `${text(host.platform)} ${text(host.architecture)}`),
+        snapshot?.lilac?.running_os && node("span", `LILAC ${snapshot.lilac.running_os}`, "badge"),
+        snapshot?.lilac?.trial && node("span", "Update trial", "badge caution"),
+        snapshot?.lilac?.ups && number(snapshot.lilac.ups.battery_percent) && node("span", `${snapshot.lilac.ups.ac_online === false ? "Battery" : "AC"} ${snapshot.lilac.ups.battery_percent}%`, snapshot.lilac.ups.ac_online === false ? "badge caution" : "badge"),
         hosted > 0 && workloadsLink(host, hosted),
         shell && group("span", "authority is-granted", flag(), "Shell enabled"),
         host.paseo?.daemon && agentsLink(paseoSummary(host.paseo), `agent-host-${host.id}`, "row-link"),

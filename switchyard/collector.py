@@ -278,6 +278,8 @@ def _validate_snapshot(data, config, *, mode="full"):
             allowed_scopes |= {"gpus", "storage"}
             if any(c.get("scope") == "utilities" for c in snapshot["coverage"]):
                 allowed_scopes.add("utilities")
+            if any(c.get("scope") == "lilac" for c in snapshot["coverage"]):
+                allowed_scopes.add("lilac")
         if paseo_enabled:
             allowed_scopes.add("paseo")
         user_scopes = set()

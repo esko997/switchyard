@@ -239,6 +239,48 @@ class Paseo(Record):
         return self
 
 
+class LilacService(Record):
+    name: Text
+    state: Text
+    pid: Count | None = None
+    restarts: Count = 0
+
+
+class LilacUPS(Record):
+    ac_online: bool | None = None
+    battery_percent: Annotated[int, Field(strict=True, ge=0, le=100)] | None = None
+    status: Text | None = None
+
+
+class LilacTrial(Record):
+    id: Text
+    release_id: Text | None = None
+    previous: Text | None = None
+    healthy: bool | None = None
+    elapsed_seconds: Count = 0
+    required_seconds: Count = 30
+
+
+class LilacHost(Record):
+    profile: Text | None = None
+    running_os: Text
+    active_os: Text | None = None
+    known_good_os: Text | None = None
+    baseline_id: Text | None = None
+    notice: Text | None = None
+    trial: LilacTrial | None = None
+    lan_ip: Text | None = None
+    tailscale_ip: Text | None = None
+    wifi_ssid: Text | None = None
+    wifi_rssi_dbm: int | None = None
+    ntp: Text | None = None
+    temp_c: int | None = None
+    ups: LilacUPS | None = None
+    services: list[LilacService] = Field(default_factory=list, max_length=64)
+    containers_count: Count = 0
+    status_url: Text | None = None
+
+
 class Snapshot(Record):
     schema_version: Literal[1]
     host_id: Text
@@ -252,10 +294,11 @@ class Snapshot(Record):
     workloads: list[Workload] = Field(max_length=512)
     coverage: list[Coverage] = Field(max_length=64)
     warnings: list[Text] = Field(max_length=64)
-    resource_observed_at: dict[Literal["host", "cpu", "memory", "gpus", "storage", "paseo", "utilities"], Text] = Field(default_factory=dict)
+    resource_observed_at: dict[Literal["host", "cpu", "memory", "gpus", "storage", "paseo", "utilities", "lilac"], Text] = Field(default_factory=dict)
     artifacts: list[Artifact] = Field(default_factory=list, max_length=512)
     paseo: Paseo | None = None
     utilities: list[Text] = Field(default_factory=list, max_length=128)
+    lilac: LilacHost | None = None
 
     @field_validator("resource_observed_at")
     @classmethod
